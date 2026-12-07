@@ -23,13 +23,13 @@ The `arch=('any')` package `omarchy-icloud-passwords` uses Arch's native system 
 ## Install via Signed Pacman Repository (Recommended)
 
 ### 1. Import & Verify the Repository Signing Key
-Download `omarchy-icloud-passwords-repo.asc` from the [`pacman-repo` release](https://github.com/nepenth/omarchy-icloud-passwords/releases/tag/pacman-repo), verify its fingerprint against the release notes, then trust it with `pacman-key`:
+Download `omarchy-icloud-passwords-repo.asc` from the [`pacman-repo` release](https://github.com/nepenth/omarchy-icloud-passwords/releases/tag/pacman-repo), verify its fingerprint matches **`48B0D44B902E7C617C28771604193AAA23E45DBE`**, then trust it with `pacman-key`:
 
 ```bash
 curl -fsSLO https://github.com/nepenth/omarchy-icloud-passwords/releases/download/pacman-repo/omarchy-icloud-passwords-repo.asc
 gpg --show-keys --with-fingerprint omarchy-icloud-passwords-repo.asc
 sudo pacman-key --add omarchy-icloud-passwords-repo.asc
-sudo pacman-key --lsign-key <VERIFIED_KEY_FINGERPRINT>
+sudo pacman-key --lsign-key 48B0D44B902E7C617C28771604193AAA23E45DBE
 ```
 
 ### 2. Add the Signed Repository to `/etc/pacman.conf`
