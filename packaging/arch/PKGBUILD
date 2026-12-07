@@ -66,19 +66,40 @@ package() {
     install -Dm644 "${_repo_root}/${rel}" "${share_dir}/${rel}"
   done
 
-  # 4. Install Omarchy Quickshell bar plugin template and optional Anisette unit template.
-  (
-    cd "${_repo_root}/omarchy"
-    find plugin -type f -print0
-  ) | while IFS= read -r -d '' rel; do
-    install -Dm644 "${_repo_root}/omarchy/${rel}" "${share_dir}/${rel}"
-  done
+  # 4. Install ready-to-run Omarchy Quickshell bar plugin (symlinked into ~/.config/omarchy/plugins/
+  #    by icp-omarchy-setup so future `pacman -Syu` updates refresh the bar widget automatically)
+  #    and optional Anisette unit template.
+  install -dm755 "${share_dir}/plugin/i18n"
+  /usr/bin/python3 -I -c '
+import json, pathlib, sys
+src_dir, dst_dir, pid, author, icp_bin = sys.argv[1:]
+src, dst = pathlib.Path(src_dir), pathlib.Path(dst_dir)
+tpl = json.loads((src / "manifest.json.template").read_text(encoding="utf-8"))
+tpl["id"] = pid
+tpl["author"] = author
+(dst / "manifest.json").write_text(json.dumps(tpl, indent=2) + "\n", encoding="utf-8")
+qml = (
+    (src / "BarWidget.qml").read_text(encoding="utf-8")
+    .replace("__PLUGIN_ID__", json.dumps(pid)[1:-1])
+    .replace("__ICP_BIN__", json.dumps(icp_bin)[1:-1])
+)
+(dst / "BarWidget.qml").write_text(qml, encoding="utf-8")
+' "${_repo_root}/omarchy/plugin" "${share_dir}/plugin" "icloud.passwords" "nepenth" "/usr/bin/icp"
+  chmod 0644 "${share_dir}/plugin/manifest.json" "${share_dir}/plugin/BarWidget.qml"
+  install -Dm644 "${_repo_root}/omarchy/plugin/KeychainIcon.qml" "${share_dir}/plugin/KeychainIcon.qml"
+  install -Dm644 "${_repo_root}/omarchy/plugin/i18n/en.json" "${share_dir}/plugin/i18n/en.json"
   install -Dm644 \
     "${_repo_root}/omarchy/systemd/icp-anisette.service" \
     "${share_dir}/systemd/icp-anisette.service.template"
 
-  # 5. Install floating TUI desktop entry and systemd user units.
+  # 5. Install floating TUI desktop entry, hicolor app icons, and systemd user units.
   install -Dm644 "${srcdir}/icloud-passwords.desktop" "${pkgdir}/usr/share/applications/icloud-passwords.desktop"
+  for sz in 16 32 48 128 256; do
+    install -Dm644 "${_repo_root}/extension/icons/icon-${sz}.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${sz}x${sz}/apps/icloud-passwords.png"
+  done
+  install -Dm644 "${_repo_root}/extension/icons/icon.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/icloud-passwords.svg"
   install -Dm644 "${srcdir}/icp-sync.service" "${pkgdir}/usr/lib/systemd/user/icp-sync.service"
   install -Dm644 "${srcdir}/icp-sync.timer" "${pkgdir}/usr/lib/systemd/user/icp-sync.timer"
 

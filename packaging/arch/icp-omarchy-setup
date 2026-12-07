@@ -174,118 +174,51 @@ else
   done
 fi
 
-# 3. Install or idempotently upgrade the Omarchy Quickshell bar plugin.
-if [ "$INSTALL_BAR_WIDGET" -eq 1 ] && [ -d "$PLUGIN_SRC" ]; then
-  PLUGIN_AUTHOR="$(id -un | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
-  [ -n "$PLUGIN_AUTHOR" ] || PLUGIN_AUTHOR="user"
-  PLUGIN_ID="${PLUGIN_AUTHOR}.icloud-passwords"
-  PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/${PLUGIN_ID}"
+# 3. Link the packaged Omarchy Quickshell bar plugin so future `pacman -Syu` upgrades
+#    automatically update BarWidget.qml without re-running icp-omarchy-setup.
+if [ "$INSTALL_BAR_WIDGET" -eq 1 ] && [ -f "$PLUGIN_SRC/manifest.json" ]; then
+  PLUGINS_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
+  PLUGIN_ID="icloud.passwords"
+  PLUGIN_LINK="$PLUGINS_ROOT/$PLUGIN_ID"
+  LEGACY_AUTHOR="$(id -un | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
+  [ -n "$LEGACY_AUTHOR" ] || LEGACY_AUTHOR="user"
+  LEGACY_ID="${LEGACY_AUTHOR}.icloud-passwords"
+  LEGACY_DIR="$PLUGINS_ROOT/$LEGACY_ID"
+  LEGACY_STAMP="${XDG_CONFIG_HOME:-$HOME/.config}/icp/omarchy-plugin-hashes.json"
 
-  PLUGIN_STATE="$(/usr/bin/python3 -I -c '
-import hashlib, json, os, pathlib, sys
+  mkdir -p "$PLUGINS_ROOT"
 
-src_dir, dst_dir, stamp_path, pid, author, icp_bin, legacy_bin, force_flag = sys.argv[1:]
-src = pathlib.Path(src_dir)
-dst = pathlib.Path(dst_dir)
-stamp_file = pathlib.Path(stamp_path)
-force = force_flag == "1"
+  # Migrate older copied per-user plugin directories from v0.1.0-v0.1.2 to the symlinked plugin.
+  if [ -d "$LEGACY_DIR" ] && [ ! -L "$LEGACY_DIR" ]; then
+    if command -v omarchy >/dev/null 2>&1; then
+      omarchy plugin disable "$LEGACY_ID" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$LEGACY_DIR"
+    rm -f "$LEGACY_STAMP"
+    echo "migrated: removed legacy copied plugin $LEGACY_DIR (replaced with pacman-tracked symlink)"
+  fi
 
-def render_for(bin_path: str) -> dict[str, bytes]:
-    tpl = json.loads((src / "manifest.json.template").read_text(encoding="utf-8"))
-    tpl["id"] = pid
-    tpl["author"] = author
-    return {
-        "manifest.json": (json.dumps(tpl, indent=2) + "\n").encode("utf-8"),
-        "BarWidget.qml": (
-            (src / "BarWidget.qml").read_text(encoding="utf-8")
-            .replace("__PLUGIN_ID__", json.dumps(pid)[1:-1])
-            .replace("__ICP_BIN__", json.dumps(bin_path)[1:-1])
-        ).encode("utf-8"),
-        "i18n/en.json": (src / "i18n" / "en.json").read_bytes(),
-    }
-
-def sha256_bytes(b: bytes) -> str:
-    return hashlib.sha256(b).hexdigest()
-
-rendered = render_for(icp_bin)
-new_hashes = {k: sha256_bytes(v) for k, v in rendered.items()}
-legacy_hashes = {k: sha256_bytes(v) for k, v in render_for(legacy_bin).items()}
-
-def matches_hashes(expected_map: dict[str, str]) -> bool:
-    for rel, expected in expected_map.items():
-        if not isinstance(rel, str) or not isinstance(expected, str):
-            return False
-        cur = dst / rel
-        if cur.is_symlink() or not cur.is_file() or sha256_bytes(cur.read_bytes()) != expected:
-            return False
-    return True
-
-if (dst.exists() or dst.is_symlink()) and not force:
-    if dst.is_symlink() or not dst.is_dir():
-        print("modified")
-        raise SystemExit(0)
-    if stamp_file.is_file() and not stamp_file.is_symlink():
-        try:
-            prev_hashes = json.loads(stamp_file.read_text(encoding="utf-8"))
-            if not isinstance(prev_hashes, dict) or not prev_hashes:
-                raise ValueError("invalid stamp")
-        except Exception:
-            print("modified")
-            raise SystemExit(0)
-        if not matches_hashes(prev_hashes):
-            print("modified")
-            raise SystemExit(0)
-        if prev_hashes == new_hashes:
-            print("unchanged")
-            raise SystemExit(0)
-        action = "upgraded"
-    elif matches_hashes(new_hashes):
-        action = "unchanged"
-    elif matches_hashes(legacy_hashes):
-        action = "upgraded"
-    else:
-        print("modified")
-        raise SystemExit(0)
-else:
-    existed = dst.exists() or dst.is_symlink()
-    if dst.is_symlink():
-        dst.unlink()
-    action = "installed" if not existed else "forced"
-
-(dst / "i18n").mkdir(parents=True, exist_ok=True)
-for rel, data in rendered.items():
-    target = dst / rel
-    if target.is_symlink():
-        target.unlink()
-    target.write_bytes(data)
-    target.chmod(0o644)
-stamp_file.parent.mkdir(parents=True, exist_ok=True)
-try:
-    os.chmod(stamp_file.parent, 0o700)
-except OSError:
-    pass
-tmp_stamp = stamp_file.with_suffix(".tmp")
-tmp_stamp.write_text(json.dumps(new_hashes, indent=2) + "\n", encoding="utf-8")
-tmp_stamp.chmod(0o600)
-os.replace(tmp_stamp, stamp_file)
-print(action)
-' "$PLUGIN_SRC" "$PLUGIN_DIR" "${XDG_CONFIG_HOME:-$HOME/.config}/icp/omarchy-plugin-hashes.json" "$PLUGIN_ID" "$PLUGIN_AUTHOR" "$ICP_BIN" "$HOME/.local/bin/icp" "$FORCE_PLUGIN")"
-
-  case "$PLUGIN_STATE" in
-    installed|upgraded|forced)
-      echo "$PLUGIN_STATE: Omarchy bar plugin $PLUGIN_DIR"
-      ;;
-    unchanged)
-      echo "up-to-date: Omarchy bar plugin $PLUGIN_DIR"
-      ;;
-    modified)
-      echo "preserved: $PLUGIN_DIR has local edits (pass --force-plugin to overwrite with packaged version)"
-      ;;
-  esac
+  if [ -L "$PLUGIN_LINK" ] && [ "$(readlink -f "$PLUGIN_LINK")" = "$PLUGIN_SRC" ]; then
+    echo "up-to-date: Omarchy bar plugin $PLUGIN_LINK -> $PLUGIN_SRC"
+  elif [ -e "$PLUGIN_LINK" ] || [ -L "$PLUGIN_LINK" ]; then
+    if [ "$FORCE_PLUGIN" -eq 1 ]; then
+      rm -rf "$PLUGIN_LINK"
+      ln -s "$PLUGIN_SRC" "$PLUGIN_LINK"
+      echo "linked: Omarchy bar plugin $PLUGIN_LINK -> $PLUGIN_SRC"
+    else
+      echo "preserved: $PLUGIN_LINK already exists (pass --force-plugin to replace with symlink to $PLUGIN_SRC)"
+    fi
+  else
+    ln -s "$PLUGIN_SRC" "$PLUGIN_LINK"
+    echo "linked: Omarchy bar plugin $PLUGIN_LINK -> $PLUGIN_SRC"
+  fi
 
   if command -v omarchy >/dev/null 2>&1; then
-    if omarchy plugin validate "$PLUGIN_DIR"; then
+    if omarchy plugin validate "$PLUGIN_SRC"; then
       if [ "$ENABLE_BAR_WIDGET" -eq 1 ]; then
+        if command -v omarchy-shell >/dev/null 2>&1; then
+          omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+        fi
         omarchy plugin enable "$PLUGIN_ID" --section right
       else
         echo "To enable and place the widget on your Omarchy bar, run:"

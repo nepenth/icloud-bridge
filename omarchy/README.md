@@ -67,7 +67,7 @@ icp login
 After signing in:
 - Reload the extension in `chrome://extensions`.
 - Open **iCloud Passwords** anytime from `Super+Space` (or right-click the bar icon).
-- After future `sudo pacman -Syu` upgrades, run `icp-omarchy-setup` to refresh unmodified Quickshell plugin files cleanly (locally edited plugin files are preserved automatically).
+- Future `sudo pacman -Syu` upgrades update the CLI, native host, launcher icons, and symlinked Omarchy bar widget automatically — no need to re-run `icp-omarchy-setup`. (Click Reload in `chrome://extensions` if extension JS/icons changed.)
 
 ---
 

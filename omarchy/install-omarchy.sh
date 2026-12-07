@@ -216,6 +216,7 @@ text = (pathlib.Path(src).read_text(encoding="utf-8")
 pathlib.Path(dst).write_text(text, encoding="utf-8")
 ' "$REPO/omarchy/plugin/BarWidget.qml" "$PLUGIN_DIR/BarWidget.qml" "$PLUGIN_ID" "$LOCAL_BIN/icp"
 
+  install -m 0644 "$REPO/omarchy/plugin/KeychainIcon.qml" "$PLUGIN_DIR/KeychainIcon.qml"
   install -m 0644 "$REPO/omarchy/plugin/i18n/en.json" "$PLUGIN_DIR/i18n/en.json"
   echo "installed: Omarchy bar plugin $PLUGIN_DIR"
 

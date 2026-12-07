@@ -166,13 +166,24 @@ BarWidget {
     return strings.t("tooltip.ok")
   }
 
-  WidgetButton {
+  BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "\u{F0306}"
+    slotSize: Style.bar.statusSlot
     active: root.alertState
     tooltipText: root.barTooltip
+    iconComponent: Component {
+      Item {
+        KeychainIcon {
+          x: (parent.width - width) / 2
+          y: (parent.height - height) / 2
+          iconSize: button.iconSize
+          color: button.active && button.useActiveColor ? button.activeColor : button.foreground
+          opacity: root.syncing ? 0.55 : 1.0
+        }
+      }
+    }
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         root.openPasswordsTui()
