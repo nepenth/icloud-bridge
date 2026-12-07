@@ -125,7 +125,7 @@ def parse_fetch_changes_response(raw: bytes) -> dict:
     f = decode_fields(raw)
     changes_blob = first(f, 1)
     if changes_blob is None:
-        return {"sync_token": None, "peers": []}
+        return {"sync_token": None, "peers": [], "more": False}
     cf = decode_fields(changes_blob)
     peers = []
     for change in cf.get(2, []):
@@ -133,7 +133,11 @@ def parse_fetch_changes_response(raw: bytes) -> dict:
         add = first(chg, 3)
         if add is not None:
             peers.append(parse_cuttlefish_peer(add))
-    return {"sync_token": first_str(cf, 1), "peers": peers}
+    return {
+        "sync_token": first_str(cf, 1),
+        "peers": peers,
+        "more": bool(first(cf, 5, 0)),
+    }
 
 
 def encode_join_with_voucher_request(peer: bytes, shares: list[TlkShare] | None = None,

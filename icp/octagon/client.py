@@ -238,9 +238,29 @@ class OctagonClient:
             name=getattr(device, "name", "") or "Mac")
         self.transport = cloudkit.CloudKitTransport(self.ck_token, self.user_id, dev, anisette)
 
+    _MAX_FETCH_CHANGES_PAGES = 64
+
     def fetch_changes(self, sync_token: str | None = None) -> dict:
-        result = self.transport.invoke("fetchChanges", cf.encode_fetch_changes_request(sync_token))
-        return cf.parse_fetch_changes_response(result.serialized_result)
+        token = sync_token
+        peers_by_hash: dict[str, dict] = {}
+        more = False
+        for _ in range(self._MAX_FETCH_CHANGES_PAGES):
+            result = self.transport.invoke("fetchChanges", cf.encode_fetch_changes_request(token))
+            page = cf.parse_fetch_changes_response(result.serialized_result)
+            for p in page.get("peers", []):
+                h = p.get("hash") or ""
+                if h:
+                    peers_by_hash[h] = p
+            next_token = page.get("sync_token")
+            more = bool(page.get("more"))
+            if next_token:
+                if next_token == token:
+                    more = False
+                    break
+                token = next_token
+            if not more or not next_token:
+                break
+        return {"sync_token": token, "peers": list(peers_by_hash.values()), "more": more}
 
     def fetch_viable_bottles(self) -> list[dict]:
         result = self.transport.invoke(

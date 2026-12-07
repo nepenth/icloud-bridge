@@ -222,10 +222,10 @@ pathlib.Path(dst).write_text(text, encoding="utf-8")
   if command -v omarchy >/dev/null 2>&1; then
     if omarchy plugin validate "$PLUGIN_DIR"; then
       if [ "$ENABLE_BAR_WIDGET" -eq 1 ]; then
-        omarchy bar put "$PLUGIN_ID" --section right
+        omarchy plugin enable "$PLUGIN_ID" --section right
       else
-        echo "To add the widget to your Omarchy bar, run:"
-        echo "  omarchy bar put $PLUGIN_ID --section right"
+        echo "To enable and place the widget on your Omarchy bar, run:"
+        echo "  omarchy plugin enable $PLUGIN_ID --section right"
       fi
     fi
   fi

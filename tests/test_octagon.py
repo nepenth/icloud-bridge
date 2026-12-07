@@ -51,6 +51,46 @@ class SyncSourcesTlksFromRpcTests(unittest.TestCase):
         self.assertEqual([r.type for r in grouped["item"]], ["item"])
         self.assertEqual([r.type for r in grouped["synckey"]], ["synckey"])
 
+    def test_fetch_changes_paginates_until_more_is_false(self):
+        from icp.proto.codec import Writer
+
+        def _make_peer_bytes(peer_hash: str) -> bytes:
+            return Writer().string(1, peer_hash).finish()
+
+        def _make_changes_resp(token: str, peer_hashes: list[str], more: bool) -> bytes:
+            cw = Writer().string(1, token)
+            for h in peer_hashes:
+                chg = Writer().message(3, _make_peer_bytes(h)).finish()
+                cw.message(2, chg)
+            if more:
+                cw.uint64(5, 1)
+            return Writer().message(1, cw.finish()).finish()
+
+        class _Result:
+            def __init__(self, raw: bytes):
+                self.serialized_result = raw
+
+        class _Transport:
+            def __init__(self):
+                self.tokens = []
+
+            def invoke(self, name, params):
+                self.assert_name = name
+                from icp.proto.codec import decode_fields, first_str
+                tok = first_str(decode_fields(params), 1)
+                self.tokens.append(tok)
+                if tok is None:
+                    return _Result(_make_changes_resp("tok-1", ["SHA256:p1"], more=True))
+                return _Result(_make_changes_resp("tok-2", ["SHA256:sponsor"], more=False))
+
+        client = octagon.OctagonClient.__new__(octagon.OctagonClient)
+        client.transport = _Transport()
+        res = client.fetch_changes()
+        self.assertEqual(client.transport.tokens, [None, "tok-1"])
+        self.assertEqual(res["sync_token"], "tok-2")
+        self.assertFalse(res["more"])
+        self.assertEqual([p["hash"] for p in res["peers"]], ["SHA256:p1", "SHA256:sponsor"])
+
     def test_sync_and_decrypt_threads_recoverable_tlks_and_view_synckeys(self):
         # The Passwords view's TLK is NOT in plain-zone tlkshare records addressed to a fresh peer:
         # `sync` obtains TLKs via fetchRecoverableTLKShares and merges its viewkey synckeys before
