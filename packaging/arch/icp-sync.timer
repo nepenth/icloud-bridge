@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic background sync for iCloud Keychain vault
+
+[Timer]
+OnStartupSec=3min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=Background sync for iCloud Keychain vault
+After=network-online.target graphical-session.target
+Wants=network-online.target
+ConditionPathExists=%h/.config/icp
+
+[Service]
+Type=oneshot
+TimeoutStartSec=15min
+ExecStart=/usr/bin/icp sync --background
+SuccessExitStatus=0 75
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.config/icp
+UMask=0077

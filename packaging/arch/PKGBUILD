@@ -1,0 +1,111 @@
+# Maintainer: nepenth <16943149+nepenth@users.noreply.github.com>
+pkgname=omarchy-icloud-passwords
+_repo_root="$(cd "${startdir}/../.." && pwd)"
+_pyproject="${_repo_root}/pyproject.toml"
+_project_version="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${_pyproject}" | head -n 1)"
+if [[ -z "${_project_version}" ]]; then
+  printf 'Unable to read version from %s\n' "${_pyproject}" >&2
+  return 1 2>/dev/null || exit 1
+fi
+pkgver="${_project_version//-/_}"
+pkgrel=1
+pkgdesc='Hardened iCloud Keychain client, Chrome extension, and Omarchy desktop integration'
+arch=('any')
+url='https://github.com/nepenth/omarchy-icloud-passwords'
+license=('MIT')
+depends=(
+  'python'
+  'python-cryptography'
+  'python-pynacl'
+  'python-requests'
+  'python-secretstorage'
+  'wl-clipboard'
+  'gnome-keyring'
+  'xdg-terminal-exec'
+)
+optdepends=(
+  'google-chrome: Chrome browser autofill via pre-registered native messaging host'
+  'chromium: Chromium browser autofill via pre-registered native messaging host'
+  'xclip: clipboard fallback on X11 sessions'
+)
+install=omarchy-icloud-passwords.install
+source=(
+  'icp'
+  'icp-host'
+  'icp-omarchy-setup'
+  'icloud-passwords.desktop'
+  'icp-sync.service'
+  'icp-sync.timer'
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+  local lib_dir="${pkgdir}/usr/lib/${pkgname}"
+  local share_dir="${pkgdir}/usr/share/${pkgname}"
+  local ext_install_path="/usr/share/${pkgname}/extension"
+
+  # 1. Install Python package source (no __pycache__/.pyc so Arch minor Python upgrades never stale).
+  install -dm755 "${lib_dir}"
+  (
+    cd "${_repo_root}"
+    find icp -type f ! -path '*/__pycache__/*' ! -name '*.pyc' ! -name '*.pyo' -print0
+  ) | while IFS= read -r -d '' rel; do
+    install -Dm644 "${_repo_root}/${rel}" "${lib_dir}/${rel}"
+  done
+
+  # 2. Install isolated CLI, NativeMessagingHost, and per-user Omarchy setup launchers.
+  install -Dm755 "${srcdir}/icp" "${pkgdir}/usr/bin/icp"
+  install -Dm755 "${srcdir}/icp-host" "${lib_dir}/icp-host"
+  install -Dm755 "${srcdir}/icp-omarchy-setup" "${pkgdir}/usr/bin/icp-omarchy-setup"
+
+  # 3. Install hardened browser extension under a fixed root-owned path for path-derived ID stability.
+  (
+    cd "${_repo_root}"
+    find extension -type f -print0
+  ) | while IFS= read -r -d '' rel; do
+    install -Dm644 "${_repo_root}/${rel}" "${share_dir}/${rel}"
+  done
+
+  # 4. Install Omarchy Quickshell bar plugin template and optional Anisette unit template.
+  (
+    cd "${_repo_root}/omarchy"
+    find plugin -type f -print0
+  ) | while IFS= read -r -d '' rel; do
+    install -Dm644 "${_repo_root}/omarchy/${rel}" "${share_dir}/${rel}"
+  done
+  install -Dm644 \
+    "${_repo_root}/omarchy/systemd/icp-anisette.service" \
+    "${share_dir}/systemd/icp-anisette.service.template"
+
+  # 5. Install floating TUI desktop entry and systemd user units.
+  install -Dm644 "${srcdir}/icloud-passwords.desktop" "${pkgdir}/usr/share/applications/icloud-passwords.desktop"
+  install -Dm644 "${srcdir}/icp-sync.service" "${pkgdir}/usr/lib/systemd/user/icp-sync.service"
+  install -Dm644 "${srcdir}/icp-sync.timer" "${pkgdir}/usr/lib/systemd/user/icp-sync.timer"
+
+  # 6. Install root-owned Chrome & Chromium native messaging host manifests wired to the
+  #    deterministic path-derived Extension ID of /usr/share/omarchy-icloud-passwords/extension.
+  local manifest_tmp
+  manifest_tmp="$(mktemp)"
+  /usr/bin/python3 -I -c '
+import hashlib, json, pathlib, sys
+out_path, ext_path, host_path = sys.argv[1:]
+digest = hashlib.sha256(ext_path.encode("utf-8")).hexdigest()[:32]
+ext_id = "".join(chr(ord("a") + int(c, 16)) for c in digest)
+payload = {
+    "name": "org.icp.native",
+    "description": "iCloud Keychain native messaging host",
+    "path": host_path,
+    "type": "stdio",
+    "allowed_origins": [f"chrome-extension://{ext_id}/"],
+}
+pathlib.Path(out_path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+' "${manifest_tmp}" "${ext_install_path}" "/usr/lib/${pkgname}/icp-host"
+
+  install -Dm644 "${manifest_tmp}" "${pkgdir}/etc/opt/chrome/native-messaging-hosts/org.icp.native.json"
+  install -Dm644 "${manifest_tmp}" "${pkgdir}/etc/chromium/native-messaging-hosts/org.icp.native.json"
+  rm -f "${manifest_tmp}"
+
+  # 7. Install MIT and third-party licenses.
+  install -Dm644 "${_repo_root}/LICENSE.md" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${_repo_root}/THIRD_PARTY_LICENSES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_LICENSES.md"
+}

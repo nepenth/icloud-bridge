@@ -2,9 +2,9 @@
 Description=Periodic background sync for iCloud Keychain vault
 
 [Timer]
-OnBootSec=3min
+OnStartupSec=3min
 OnUnitActiveSec=6h
-RandomizedDelaySec=10min
+RandomizedDelaySec=15min
 Persistent=true
 
 [Install]

@@ -1,52 +1,96 @@
-# Omarchy Linux + Chrome Integration
+# Omarchy Linux + Chrome Integration (`omarchy-icloud-passwords`)
 
-First-class desktop integration for [Omarchy Linux](https://omarchy.org/) (Arch + Hyprland + Quickshell + Google Chrome).
+First-class Arch/Omarchy Linux packaging and desktop integration for [Omarchy Linux](https://omarchy.org/) (Arch + Hyprland + Quickshell + Google Chrome + GNOME Keyring).
 
-## What This Adds
+## What the Arch Package Installs
 
-- **Isolated `icp` launcher (`~/.local/bin/icp`):** Runs Python in `-I` isolated mode with inherited `PYTHON*` variables scrubbed.
-- **Persistent desktop config (`~/.config/icp/config.json`):** Stores your loopback `anisette_url` (`http://127.0.0.1:6969`) and enables `require_keyring: true` so Chrome's native host and systemd background sync work seamlessly without shell-profile env hacks, while refusing plaintext `master.key` fallback if GNOME Keyring is locked.
-- **Hardened Chrome Extension (`extension/`):**
-  - HTTPS-only, top-frame-only (`all_frames: false`)
-  - Closed Shadow DOM dropdown with clickjacking tamper detection
-  - `e.isTrusted` + user-activation / keyboard-navigation gating
-  - Two-step least-privilege native protocol (`match` returns metadata only; `get_credential` / `totp` fetch secrets on demand after a trusted user click; `notes` never leave the host)
-  - Authoritative origin derivation from Chrome `sender.url` / pinned tab origin
-- **Floating Omarchy TUI Launcher:** Installs `iCloud Passwords` into your app launcher (`Super+Space`), opening `icp show` in a floating terminal (`TUI.float`) with `wl-copy --sensitive --paste-once` and 30-second clipboard auto-clear.
-- **Systemd User Units:**
-  - `icp-anisette.service`: runs local `anisette-rs` strictly on `127.0.0.1:6969`
-  - `icp-sync.timer` / `icp-sync.service`: runs `icp sync --background` every 6 hours
-- **Omarchy Quickshell Bar Widget:** Optional status icon showing vault sync state (highlights if sign-in is needed or sync fails) with a theme-following `PopupCard` for opening the passwords TUI, syncing, or signing in.
+The `arch=('any')` package `omarchy-icloud-passwords` uses Arch's native system Python libraries (`python-cryptography`, `python-pynacl`, `python-requests`, `python-secretstorage`) plus a vendored pure-Python `icp.auth._pysrp` module so Arch minor Python upgrades never break a bundled virtualenv.
 
-## Quickstart on Omarchy
+| Path | Purpose |
+|---|---|
+| `/usr/bin/icp` | Isolated Python (`-I`) CLI launcher with `PYTHON*` env vars scrubbed |
+| `/usr/bin/icp-omarchy-setup` | Idempotent per-user setup & upgrade helper (config, bar widget, user timer, extra browsers) |
+| `/usr/lib/omarchy-icloud-passwords/` | Hardened `icp` package + isolated `icp-host` NativeMessagingHost launcher |
+| `/etc/opt/chrome/native-messaging-hosts/org.icp.native.json` | Root-owned Chrome host manifest wired to the path-derived Extension ID (`gokleeciecmjoffdhnebkincgpfjeggp`) |
+| `/etc/chromium/native-messaging-hosts/org.icp.native.json` | Root-owned Chromium host manifest wired to the same path-derived Extension ID |
+| `/usr/share/omarchy-icloud-passwords/extension/` | Hardened HTTPS-only, top-frame-only Chrome extension (load unpacked once) |
+| `/usr/share/omarchy-icloud-passwords/plugin/` | Native Omarchy Quickshell bar widget template |
+| `/usr/share/applications/icloud-passwords.desktop` | Floating Omarchy TUI launcher (`TUI.float`) for `Super+Space` |
+| `/usr/lib/systemd/user/icp-sync.{service,timer}` | Hardened 6-hour background vault sync unit (gated on `~/.config/icp`) |
 
-### 1. Load the Chrome Extension
+---
+
+## Install via Signed Pacman Repository (Recommended)
+
+### 1. Import & Verify the Repository Signing Key
+Download `omarchy-icloud-passwords-repo.asc` from the [`pacman-repo` release](https://github.com/nepenth/omarchy-icloud-passwords/releases/tag/pacman-repo), verify its fingerprint against the release notes, then trust it with `pacman-key`:
+
+```bash
+curl -fsSLO https://github.com/nepenth/omarchy-icloud-passwords/releases/download/pacman-repo/omarchy-icloud-passwords-repo.asc
+gpg --show-keys --with-fingerprint omarchy-icloud-passwords-repo.asc
+sudo pacman-key --add omarchy-icloud-passwords-repo.asc
+sudo pacman-key --lsign-key <VERIFIED_KEY_FINGERPRINT>
+```
+
+### 2. Add the Signed Repository to `/etc/pacman.conf`
+Never use `TrustAll` for a keychain package — require valid GPG signatures on both database and packages:
+
+```ini
+[omarchy-icloud-passwords]
+SigLevel = Required
+Server = https://github.com/nepenth/omarchy-icloud-passwords/releases/download/pacman-repo
+```
+
+### 3. Install & Complete Per-User Omarchy Setup
+```bash
+sudo pacman -Syu omarchy-icloud-passwords
+icp-omarchy-setup --enable-bar-widget
+```
+
+### 4. Load the Chrome Extension Once
 1. Open Google Chrome and navigate to `chrome://extensions`.
 2. Enable **Developer mode** (top-right).
-3. Click **Load unpacked** and select this repository's `extension/` directory.
-4. Copy the 32-character **Extension ID** shown on the card.
+3. Click **Load unpacked** and select `/usr/share/omarchy-icloud-passwords/extension`.
+4. Chrome automatically derives the deterministic path-based Extension ID `gokleeciecmjoffdhnebkincgpfjeggp`, which is already authorized in `/etc/opt/chrome/native-messaging-hosts/org.icp.native.json` (no manual ID copy-pasting needed).
 
-### 2. Run the Omarchy Installer
-```bash
-chmod +x omarchy/install-omarchy.sh
-omarchy/install-omarchy.sh --chrome-ext-id <YOUR_32_CHAR_EXTENSION_ID>
-```
-Pass `--enable-bar-widget` if you want the installer to place the status icon directly on the right side of your Omarchy bar, or `--no-bar-widget` to skip installing the shell plugin.
+### 5. Configure a Local Windows-ADI Anisette Server & Sign In
+> [!IMPORTANT]
+> As of late 2026, Apple rejects Android-APK Anisette providers (`Dadoum/anisette-v3-server` / `omnisette-server`) that advertise macOS client info, and `anisette-v3-server` disables TLS verification during provisioning. For that reason, `omarchy-icloud-passwords` does **not** bundle `anisette-v3-server`.
 
-### 3. Start a Local Anisette Server (Loopback Only)
-Build/install [`Sank6/anisette-rs`](https://github.com/Sank6/anisette-rs) so the binary lives at `~/.local/bin/anisette-server`, then start the user service:
-```bash
-systemctl --user enable --now icp-anisette.service
-```
-Using a local loopback server avoids sharing Apple machine-identity metadata with third-party servers.
+Run a local Windows-ADI Anisette server on loopback (e.g., [`Sank6/Anisette-on-Wine`](https://github.com/Sank6/Anisette-on-Wine) bound to `127.0.0.1:6969`), then point `icp` at it and sign in once:
 
-### 4. Sign In Once
 ```bash
+icp config --anisette-url http://127.0.0.1:6969
 icp login
 ```
-- Enter your Apple ID, password, and 2FA code (entered hidden via `getpass`).
-- Pick your device's escrow bottle and enter its passcode once to join your Octagon trust circle.
-- Reload the Chrome extension in `chrome://extensions`.
+
+After signing in:
+- Reload the extension in `chrome://extensions`.
+- Open **iCloud Passwords** anytime from `Super+Space` (or right-click the bar icon).
+- After future `sudo pacman -Syu` upgrades, run `icp-omarchy-setup` to refresh unmodified Quickshell plugin files cleanly (locally edited plugin files are preserved automatically).
+
+---
+
+## Local Build from Source (Arch / Omarchy)
+
+```bash
+git clone https://github.com/nepenth/omarchy-icloud-passwords.git
+cd omarchy-icloud-passwords
+scripts/build-arch-package.sh
+sudo pacman -U packaging/arch/omarchy-icloud-passwords-*-any.pkg.tar.zst
+```
+
+For quick developer-checkout testing without `pacman`, [`omarchy/install-omarchy.sh`](install-omarchy.sh) remains available.
+
+---
+
+## Maintainer: Release Signing Key Setup
+
+Create a dedicated GPG signing key (separate from personal GPG keys) and store it in the `production-release` GitHub Environment secrets:
+- `PACMAN_GPG_PRIVATE_KEY`: armored private signing key (`gpg --armor --export-secret-keys <FPR>`)
+- `PACMAN_GPG_PASSPHRASE`: passphrase for the signing key (optional if using a dedicated passphrase-free CI subkey)
+
+Pushing a version tag matching `pyproject.toml` (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers `.github/workflows/release.yml`, which runs all tests, builds the Arch package, smoke-tests installing it, signs the package + pacman DB with `repo-add -s`, verifies all signatures against the exported public key, publishes the versioned GitHub Release, and updates the fixed `pacman-repo` release.
 
 ### Optional: Hyprland Keybinding
-To open the floating `iCloud Passwords` TUI on a hotkey (e.g., `Super+Shift+P`), add a binding to `~/.config/hypr/bindings.lua` following Omarchy's Hyprland guide, launching `xdg-terminal-exec --app-id=TUI.float -e icp show`.
+To open the floating `iCloud Passwords` TUI on a hotkey (e.g., `Super+Shift+P`), add a binding to `~/.config/hypr/bindings.lua` launching `xdg-terminal-exec --app-id=TUI.float -e /usr/bin/icp show`.

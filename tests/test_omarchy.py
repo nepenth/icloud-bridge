@@ -62,13 +62,109 @@ class OmarchyAssetsTests(unittest.TestCase):
     def test_systemd_units_include_sandboxing_and_ordering(self):
         anisette_unit = (REPO / "omarchy/systemd/icp-anisette.service").read_text()
         for directive in ("ProtectSystem=strict", "PrivateDevices=yes", "NoNewPrivileges=yes",
-                          "UnsetEnvironment=DBUS_SESSION_BUS_ADDRESS", "127.0.0.1"):
+                          "UnsetEnvironment=DBUS_SESSION_BUS_ADDRESS", "127.0.0.1",
+                          "AF_UNIX", "StartLimitBurst=", "StateDirectory=icp-anisette",
+                          "XDG_CONFIG_HOME=%h/.local/state/icp-anisette"):
             self.assertIn(directive, anisette_unit)
+        self.assertNotIn("ReadWritePaths=%h/.config", anisette_unit)
 
-        sync_unit = (REPO / "omarchy/systemd/icp-sync.service").read_text()
-        for directive in ("TimeoutStartSec=15min", "icp-anisette.service",
-                          "ProtectSystem=strict", "ReadWritePaths=%h/.config/icp"):
-            self.assertIn(directive, sync_unit)
+        for sync_path in (REPO / "omarchy/systemd/icp-sync.service",
+                          REPO / "packaging/arch/icp-sync.service"):
+            sync_unit = sync_path.read_text()
+            for directive in ("TimeoutStartSec=15min", "ConditionPathExists=%h/.config/icp",
+                              "ProtectSystem=strict", "ReadWritePaths=%h/.config/icp",
+                              "SuccessExitStatus=0 75"):
+                self.assertIn(directive, sync_unit)
+        self.assertIn("ExecStart=/usr/bin/icp sync --background",
+                      (REPO / "packaging/arch/icp-sync.service").read_text())
+
+    def test_arch_packaging_assets_and_path_derived_extension_id(self):
+        import hashlib
+
+        pkgbuild = (REPO / "packaging/arch/PKGBUILD").read_text()
+        self.assertIn("pkgname=omarchy-icloud-passwords", pkgbuild)
+        self.assertIn("arch=('any')", pkgbuild)
+        self.assertIn("org.icp.native.json", pkgbuild)
+        self.assertNotIn("com.icloud.passwords.json", pkgbuild)
+        self.assertNotIn("anisette-v3-server", pkgbuild)
+
+        for launcher in (REPO / "packaging/arch/icp", REPO / "packaging/arch/icp-host"):
+            body = launcher.read_text()
+            self.assertIn("/usr/bin/python3 -I", body)
+            self.assertIn("unset PYTHONPATH", body)
+            self.assertIn("/usr/lib/omarchy-icloud-passwords", body)
+
+        desktop = (REPO / "packaging/arch/icloud-passwords.desktop").read_text()
+        self.assertIn("Exec=xdg-terminal-exec --app-id=TUI.float -e /usr/bin/icp show", desktop)
+
+        # Deterministic path-derived ID for /usr/share/omarchy-icloud-passwords/extension
+        ext_path = "/usr/share/omarchy-icloud-passwords/extension"
+        digest = hashlib.sha256(ext_path.encode("utf-8")).hexdigest()[:32]
+        ext_id = "".join(chr(ord("a") + int(c, 16)) for c in digest)
+        self.assertEqual(ext_id, "gokleeciecmjoffdhnebkincgpfjeggp")
+        # Ensure manifest.json does NOT embed a world-readable public "key" for unpacked installs.
+        manifest = json.loads((REPO / "extension/manifest.json").read_text())
+        self.assertNotIn("key", manifest)
+
+    def test_vendored_pysrp_roundtrip_and_tamper_rejection(self):
+        from icp.auth import _pysrp as srp
+
+        orig_rfc = srp._rfc5054_compat
+        orig_no_user = srp._no_username_in_x
+        try:
+            for no_user in (False, True):
+                srp.rfc5054_enable(True)
+                srp.no_username_in_x(no_user)
+                salt, vkey = srp.create_salted_verification_key(
+                    b"user@example.com", b"correct-horse-battery",
+                    hash_alg=srp.SHA256, ng_type=srp.NG_2048,
+                )
+                usr = srp.User(b"user@example.com", b"correct-horse-battery",
+                               hash_alg=srp.SHA256, ng_type=srp.NG_2048)
+                uname, A = usr.start_authentication()
+                ver = srp.Verifier(uname, salt, vkey, A, hash_alg=srp.SHA256, ng_type=srp.NG_2048)
+                s, B = ver.get_challenge()
+                M = usr.process_challenge(s, B)
+                self.assertIsNotNone(M)
+                HAMK = ver.verify_session(M)
+                self.assertIsNotNone(HAMK)
+                # Tampered HAMK must NOT authenticate
+                usr.verify_session(b"\x00" * len(HAMK))
+                self.assertFalse(usr.authenticated())
+                usr.verify_session(HAMK)
+                self.assertTrue(usr.authenticated())
+                self.assertEqual(usr.get_session_key(), ver.get_session_key())
+
+                # Zero shared secret attack: B == (k * v) % N must be rejected cleanly
+                usr_zero = srp.User(b"user@example.com", b"correct-horse-battery",
+                                    hash_alg=srp.SHA256, ng_type=srp.NG_2048)
+                bad_B = srp.long_to_bytes((usr_zero.k * srp.bytes_to_long(vkey)) % usr_zero.N)
+                self.assertIsNone(usr_zero.process_challenge(salt, bad_B))
+
+                # Oversized B (257 bytes >= N) must return None instead of raising ValueError
+                self.assertIsNone(usr_zero.process_challenge(salt, b"\x01" + b"\x00" * 256))
+        finally:
+            srp.rfc5054_enable(orig_rfc)
+            srp.no_username_in_x(orig_no_user)
+
+    def test_pacman_repo_script_fails_closed_and_blocks_traversal(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PACMAN_GPG_")}
+        res = subprocess.run(
+            ["bash", str(REPO / "scripts/build-pacman-repo.sh"),
+             "packaging/arch", "dist/test-pacman-repo-unused"],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("PACMAN_GPG_PRIVATE_KEY", res.stderr)
+
+        # Path traversal outside repo must be rejected even with --unsigned-local
+        res_trav = subprocess.run(
+            ["bash", str(REPO / "scripts/build-pacman-repo.sh"),
+             "--unsigned-local", "packaging/arch", "../../../tmp/icp-should-not-delete"],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+        self.assertNotEqual(res_trav.returncode, 0)
+        self.assertIn("outside repository root", res_trav.stderr)
 
     def test_install_scripts_reject_malicious_extension_ids_and_remote_anisette(self):
         bad_ids = [
@@ -80,6 +176,7 @@ class OmarchyAssetsTests(unittest.TestCase):
         for script, flag in (
             (REPO / "host/install.sh", []),
             (REPO / "omarchy/install-omarchy.sh", ["--chrome-ext-id"]),
+            (REPO / "packaging/arch/icp-omarchy-setup", ["--chrome-ext-id"]),
         ):
             for bad in bad_ids:
                 res = subprocess.run(
@@ -89,12 +186,15 @@ class OmarchyAssetsTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0, f"{script.name} accepted {bad!r}")
 
         # Non-loopback anisette URL must be refused without --allow-remote-anisette.
-        res = subprocess.run(
-            ["bash", str(REPO / "omarchy/install-omarchy.sh"),
-             "--anisette-url", "https://remote.example.com"],
-            capture_output=True, text=True, timeout=5,
-        )
-        self.assertNotEqual(res.returncode, 0)
+        for script in (
+            REPO / "omarchy/install-omarchy.sh",
+            REPO / "packaging/arch/icp-omarchy-setup",
+        ):
+            res = subprocess.run(
+                ["bash", str(script), "--anisette-url", "https://remote.example.com"],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(res.returncode, 0, f"{script.name} accepted remote URL without opt-in")
 
     def test_status_never_prompts_locked_keyring(self):
         class _LockedColl:

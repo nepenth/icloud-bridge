@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# Per-user Omarchy setup and idempotent upgrade helper for omarchy-icloud-passwords.
+#
+# Usage:
+#   icp-omarchy-setup [--anisette-url URL] [--allow-remote-anisette]
+#                     [--enable-bar-widget] [--no-bar-widget] [--force-plugin]
+#                     [--chrome-ext-id EXT_ID] [--no-timer]
+#
+# Safe to re-run after `pacman -Syu`: refreshes unmodified stock Quickshell plugin files
+# while preserving locally edited plugins unless --force-plugin is passed.
+set -euo pipefail
+
+ICP_BIN="/usr/bin/icp"
+ICP_HOST="/usr/lib/omarchy-icloud-passwords/icp-host"
+SHARE_DIR="/usr/share/omarchy-icloud-passwords"
+PLUGIN_SRC="$SHARE_DIR/plugin"
+EXT_DIR="$SHARE_DIR/extension"
+
+ANISETTE_URL=""
+ALLOW_REMOTE_ANISETTE=0
+INSTALL_BAR_WIDGET=1
+ENABLE_BAR_WIDGET=0
+FORCE_PLUGIN=0
+ENABLE_TIMER=1
+CUSTOM_EXT_ID=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --anisette-url)
+      [ $# -ge 2 ] || { echo "error: --anisette-url requires a value" >&2; exit 2; }
+      ANISETTE_URL="$2"
+      shift 2
+      ;;
+    --allow-remote-anisette)
+      ALLOW_REMOTE_ANISETTE=1
+      shift
+      ;;
+    --enable-bar-widget)
+      INSTALL_BAR_WIDGET=1
+      ENABLE_BAR_WIDGET=1
+      shift
+      ;;
+    --no-bar-widget)
+      INSTALL_BAR_WIDGET=0
+      shift
+      ;;
+    --force-plugin)
+      FORCE_PLUGIN=1
+      shift
+      ;;
+    --no-timer)
+      ENABLE_TIMER=0
+      shift
+      ;;
+    --chrome-ext-id)
+      [ $# -ge 2 ] || { echo "error: --chrome-ext-id requires a value" >&2; exit 2; }
+      CUSTOM_EXT_ID="$2"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,12p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$EUID" -eq 0 ]; then
+  echo "error: run icp-omarchy-setup as your normal desktop user, not root" >&2
+  exit 2
+fi
+
+if [ -n "$CUSTOM_EXT_ID" ] && [[ ! "$CUSTOM_EXT_ID" =~ ^[a-p]{32}$ ]]; then
+  echo "error: invalid Chrome extension ID (expected 32 lowercase letters a-p)" >&2
+  exit 2
+fi
+
+if [ -n "$ANISETTE_URL" ]; then
+  /usr/bin/python3 -I -c '
+import ipaddress, sys
+from urllib.parse import urlsplit
+url, allow_remote = sys.argv[1], sys.argv[2] == "1"
+parts = urlsplit(url.strip())
+host = (parts.hostname or "").strip("[]").lower()
+if parts.scheme not in ("http", "https") or not host:
+    raise SystemExit("error: invalid --anisette-url")
+is_loopback = host == "localhost"
+if not is_loopback:
+    try:
+        is_loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        is_loopback = False
+if not is_loopback:
+    if not allow_remote:
+        raise SystemExit("error: refusing non-loopback --anisette-url without --allow-remote-anisette")
+    if parts.scheme != "https":
+        raise SystemExit("error: remote --anisette-url must use https://")
+' "$ANISETTE_URL" "$ALLOW_REMOTE_ANISETTE"
+fi
+
+# 1. Persist secure Omarchy defaults in ~/.config/icp/config.json.
+if [ -n "$ANISETTE_URL" ]; then
+  "$ICP_BIN" config --anisette-url "$ANISETTE_URL" --require-keyring on >/dev/null
+  echo "configured: ${XDG_CONFIG_HOME:-$HOME/.config}/icp/config.json (anisette_url=$ANISETTE_URL, require_keyring=on)"
+else
+  "$ICP_BIN" config --require-keyring on >/dev/null
+  echo "configured: ${XDG_CONFIG_HOME:-$HOME/.config}/icp/config.json (require_keyring=on)"
+fi
+
+# 2. Compute path-derived Extension ID for /usr/share/omarchy-icloud-passwords/extension
+#    and write user manifests for Chromium-family browsers that do not read /etc/opt/chrome/.
+DEFAULT_EXT_ID="$(/usr/bin/python3 -I -c '
+import hashlib, sys
+h = hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:32]
+print("".join(chr(ord("a") + int(c, 16)) for c in h))
+' "$EXT_DIR")"
+TARGET_EXT_ID="${CUSTOM_EXT_ID:-$DEFAULT_EXT_ID}"
+
+write_native_manifest() {
+  local dir="$1"
+  mkdir -p "$dir"
+  local tmp
+  tmp="$(mktemp "$dir/.org.icp.native.XXXXXX")"
+  chmod 0600 "$tmp"
+  /usr/bin/python3 -I -c '
+import json, pathlib, sys
+out, host, ext_id = sys.argv[1:]
+payload = {
+    "name": "org.icp.native",
+    "description": "iCloud Keychain native messaging host",
+    "path": host,
+    "type": "stdio",
+    "allowed_origins": [f"chrome-extension://{ext_id}/"],
+}
+pathlib.Path(out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+' "$tmp" "$ICP_HOST" "$TARGET_EXT_ID"
+  mv -f "$tmp" "$dir/org.icp.native.json"
+  echo "installed: $dir/org.icp.native.json"
+}
+
+if [ -n "$CUSTOM_EXT_ID" ]; then
+  # Custom extension ID overrides system Chrome/Chromium manifest at user scope.
+  manifests_written=0
+  for base in \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/chromium" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/BraveSoftware/Brave-Browser" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/helium" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/net.imput.helium" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/microsoft-edge"
+  do
+    if [ -d "$base" ]; then
+      write_native_manifest "$base/NativeMessagingHosts"
+      manifests_written=$((manifests_written + 1))
+    fi
+  done
+  if [ "$manifests_written" -eq 0 ]; then
+    echo "error: --chrome-ext-id was specified, but no supported Chromium browser profile directory exists under ${XDG_CONFIG_HOME:-$HOME/.config}" >&2
+    exit 1
+  fi
+else
+  # Chrome & Chromium already have root-owned /etc/opt/chrome and /etc/chromium manifests.
+  # Add user manifests for additional Chromium browsers present on this machine.
+  for base in \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/BraveSoftware/Brave-Browser" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/helium" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/net.imput.helium" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/microsoft-edge"
+  do
+    [ -d "$base" ] && write_native_manifest "$base/NativeMessagingHosts"
+  done
+fi
+
+# 3. Install or idempotently upgrade the Omarchy Quickshell bar plugin.
+if [ "$INSTALL_BAR_WIDGET" -eq 1 ] && [ -d "$PLUGIN_SRC" ]; then
+  PLUGIN_AUTHOR="$(id -un | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
+  [ -n "$PLUGIN_AUTHOR" ] || PLUGIN_AUTHOR="user"
+  PLUGIN_ID="${PLUGIN_AUTHOR}.icloud-passwords"
+  PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/${PLUGIN_ID}"
+
+  PLUGIN_STATE="$(/usr/bin/python3 -I -c '
+import hashlib, json, os, pathlib, sys
+
+src_dir, dst_dir, stamp_path, pid, author, icp_bin, legacy_bin, force_flag = sys.argv[1:]
+src = pathlib.Path(src_dir)
+dst = pathlib.Path(dst_dir)
+stamp_file = pathlib.Path(stamp_path)
+force = force_flag == "1"
+
+def render_for(bin_path: str) -> dict[str, bytes]:
+    tpl = json.loads((src / "manifest.json.template").read_text(encoding="utf-8"))
+    tpl["id"] = pid
+    tpl["author"] = author
+    return {
+        "manifest.json": (json.dumps(tpl, indent=2) + "\n").encode("utf-8"),
+        "BarWidget.qml": (
+            (src / "BarWidget.qml").read_text(encoding="utf-8")
+            .replace("__PLUGIN_ID__", json.dumps(pid)[1:-1])
+            .replace("__ICP_BIN__", json.dumps(bin_path)[1:-1])
+        ).encode("utf-8"),
+        "i18n/en.json": (src / "i18n" / "en.json").read_bytes(),
+    }
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+rendered = render_for(icp_bin)
+new_hashes = {k: sha256_bytes(v) for k, v in rendered.items()}
+legacy_hashes = {k: sha256_bytes(v) for k, v in render_for(legacy_bin).items()}
+
+def matches_hashes(expected_map: dict[str, str]) -> bool:
+    for rel, expected in expected_map.items():
+        if not isinstance(rel, str) or not isinstance(expected, str):
+            return False
+        cur = dst / rel
+        if cur.is_symlink() or not cur.is_file() or sha256_bytes(cur.read_bytes()) != expected:
+            return False
+    return True
+
+if (dst.exists() or dst.is_symlink()) and not force:
+    if dst.is_symlink() or not dst.is_dir():
+        print("modified")
+        raise SystemExit(0)
+    if stamp_file.is_file() and not stamp_file.is_symlink():
+        try:
+            prev_hashes = json.loads(stamp_file.read_text(encoding="utf-8"))
+            if not isinstance(prev_hashes, dict) or not prev_hashes:
+                raise ValueError("invalid stamp")
+        except Exception:
+            print("modified")
+            raise SystemExit(0)
+        if not matches_hashes(prev_hashes):
+            print("modified")
+            raise SystemExit(0)
+        if prev_hashes == new_hashes:
+            print("unchanged")
+            raise SystemExit(0)
+        action = "upgraded"
+    elif matches_hashes(new_hashes):
+        action = "unchanged"
+    elif matches_hashes(legacy_hashes):
+        action = "upgraded"
+    else:
+        print("modified")
+        raise SystemExit(0)
+else:
+    existed = dst.exists() or dst.is_symlink()
+    if dst.is_symlink():
+        dst.unlink()
+    action = "installed" if not existed else "forced"
+
+(dst / "i18n").mkdir(parents=True, exist_ok=True)
+for rel, data in rendered.items():
+    target = dst / rel
+    if target.is_symlink():
+        target.unlink()
+    target.write_bytes(data)
+    target.chmod(0o644)
+stamp_file.parent.mkdir(parents=True, exist_ok=True)
+try:
+    os.chmod(stamp_file.parent, 0o700)
+except OSError:
+    pass
+tmp_stamp = stamp_file.with_suffix(".tmp")
+tmp_stamp.write_text(json.dumps(new_hashes, indent=2) + "\n", encoding="utf-8")
+tmp_stamp.chmod(0o600)
+os.replace(tmp_stamp, stamp_file)
+print(action)
+' "$PLUGIN_SRC" "$PLUGIN_DIR" "${XDG_CONFIG_HOME:-$HOME/.config}/icp/omarchy-plugin-hashes.json" "$PLUGIN_ID" "$PLUGIN_AUTHOR" "$ICP_BIN" "$HOME/.local/bin/icp" "$FORCE_PLUGIN")"
+
+  case "$PLUGIN_STATE" in
+    installed|upgraded|forced)
+      echo "$PLUGIN_STATE: Omarchy bar plugin $PLUGIN_DIR"
+      ;;
+    unchanged)
+      echo "up-to-date: Omarchy bar plugin $PLUGIN_DIR"
+      ;;
+    modified)
+      echo "preserved: $PLUGIN_DIR has local edits (pass --force-plugin to overwrite with packaged version)"
+      ;;
+  esac
+
+  if command -v omarchy >/dev/null 2>&1; then
+    if omarchy plugin validate "$PLUGIN_DIR"; then
+      if [ "$ENABLE_BAR_WIDGET" -eq 1 ]; then
+        omarchy bar put "$PLUGIN_ID" --section right
+      else
+        echo "To place the widget on your Omarchy bar, run:"
+        echo "  omarchy bar put $PLUGIN_ID --section right"
+      fi
+    fi
+  fi
+fi
+
+# 4. Enable periodic background sync user timer (only activates once ~/.config/icp exists).
+if [ "$ENABLE_TIMER" -eq 1 ] && command -v systemctl >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+  systemctl --user daemon-reload
+  systemctl --user enable --now icp-sync.timer
+  echo "enabled: icp-sync.timer"
+fi
+
+echo ""
+echo "Setup complete!"
+echo "  1. Load unpacked Chrome extension from: $EXT_DIR"
+echo "     (Chrome automatically assigns ID $DEFAULT_EXT_ID — already allowed in /etc/opt/chrome/native-messaging-hosts/org.icp.native.json)"
+echo "  2. Configure your local Anisette URL if not yet set:"
+echo "     icp config --anisette-url http://127.0.0.1:6969"
+echo "  3. Sign in once: icp login"
+echo "  4. Launch anytime via Super+Space -> 'iCloud Passwords'"

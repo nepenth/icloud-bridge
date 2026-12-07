@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  arch-test-and-package:
+    name: Arch tests & package smoke build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container: archlinux:base-devel@sha256:8745817f349ed24373341ddb92776209eeec3f0364ea48f7f645ac5800d30a50
+    steps:
+      - name: Install git for checkout
+        run: pacman -Syu --noconfirm --needed git
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Arch runtime and test dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            python \
+            python-cryptography \
+            python-pynacl \
+            python-requests \
+            python-secretstorage \
+            python-pytest \
+            wl-clipboard \
+            gnome-keyring \
+            xdg-terminal-exec \
+            nodejs
+
+      - name: Static checks (bash & extension JS)
+        run: |
+          bash -n \
+            host/install.sh \
+            host/icp-host.sh \
+            omarchy/install-omarchy.sh \
+            packaging/arch/icp \
+            packaging/arch/icp-host \
+            packaging/arch/icp-omarchy-setup \
+            scripts/build-arch-package.sh \
+            scripts/build-pacman-repo.sh
+          node --check extension/background.js
+          node --check extension/content.js
+          node --check extension/popup.js
+
+      - name: Run Python test suite against Arch system libraries
+        run: PYTHONPATH="$PWD" pytest tests -v
+
+      - name: Build Arch package
+        run: scripts/build-arch-package.sh
+
+      - name: Smoke-test installed Arch package
+        run: |
+          pkg=(packaging/arch/omarchy-icloud-passwords-*-any.pkg.tar.zst)
+          test -f "${pkg[0]}"
+          pacman -U --noconfirm "${pkg[0]}"
+          /usr/bin/icp --help >/dev/null
+          /usr/bin/icp status --json | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["signed_in"] is False'
+          test -f /etc/opt/chrome/native-messaging-hosts/org.icp.native.json
+          test -f /etc/chromium/native-messaging-hosts/org.icp.native.json
+          test -f /usr/share/applications/icloud-passwords.desktop
+          test -f /usr/lib/systemd/user/icp-sync.service
+          test -f /usr/lib/systemd/user/icp-sync.timer
+          test -x /usr/bin/icp-omarchy-setup
+          test -x /usr/lib/omarchy-icloud-passwords/icp-host

@@ -1,7 +1,8 @@
 [Unit]
 Description=Background sync for iCloud Keychain vault
-After=network-online.target graphical-session.target icp-anisette.service
+After=network-online.target graphical-session.target
 Wants=network-online.target
+ConditionPathExists=%h/.config/icp
 
 [Service]
 Type=oneshot

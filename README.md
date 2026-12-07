@@ -151,11 +151,11 @@ diag     read-only diagnostics: zones, groups (counts only, no secrets)
 logout   shred local session, encrypted caches, and master key (--wipe-device, --keep-key)
 ```
 
-## Omarchy Linux & Hardened Chrome Setup
+## Omarchy Linux & Hardened Chrome Package
 
-This fork includes a security-hardened extension/host/vault stack (closed Shadow DOM autofill with clickjacking protection, HTTPS-only top-frame scope, two-step least-privilege native protocol, public-suffix domain isolation, domain-separated HKDF vault encryption, and sensitive Wayland clipboard auto-clear) plus first-class Omarchy Linux integration (systemd user units, floating TUI launcher, and Quickshell bar widget).
+This fork (`omarchy-icloud-passwords`) includes a security-hardened extension/host/vault stack (closed Shadow DOM autofill with clickjacking protection, HTTPS-only top-frame scope, two-step least-privilege native protocol, public-suffix domain isolation, domain-separated HKDF vault encryption, and sensitive Wayland clipboard auto-clear) plus an `arch=('any')` Arch/Omarchy `pacman` package with a GPG-signed repository, floating TUI launcher, systemd user sync timer, and native Quickshell bar widget.
 
-See [omarchy/README.md](omarchy/README.md) for the Omarchy + Chrome setup guide.
+See [omarchy/README.md](omarchy/README.md) for the signed pacman repository and Omarchy + Chrome setup guide.
 
 ## Credits
 

@@ -1,10 +1,16 @@
 [Unit]
-Description=Local Anisette v3 server for iCloud Keychain (loopback-only)
+Description=Local Anisette server for iCloud Keychain (loopback-only template)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
+StateDirectory=icp-anisette
+StateDirectoryMode=0700
+Environment=XDG_CONFIG_HOME=%h/.local/state/icp-anisette
+Environment=XDG_DATA_HOME=%h/.local/state/icp-anisette
 ExecStart=%h/.local/bin/anisette-server --host 127.0.0.1 --port 6969
 Restart=on-failure
 RestartSec=5
@@ -12,9 +18,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 UnsetEnvironment=DBUS_SESSION_BUS_ADDRESS
-ReadWritePaths=%h/.config %h/.local/share
 UMask=0077
 
 [Install]

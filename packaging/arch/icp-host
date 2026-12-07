@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# System-packaged isolated NativeMessagingHost launcher for omarchy-icloud-passwords.
+# Invoked by Chrome/Chromium with extension stdio; never trusts inherited PYTHON* variables
+# or user-writable launcher paths.
+set -euo pipefail
+
+unset PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTHONINSPECT PYTHONUSERBASE PYTHONOPTIMIZE
+
+# SecretStorage needs the session bus address even when the browser omits it.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+  bus="${XDG_RUNTIME_DIR:-/run/user/$UID}/bus"
+  if [ -S "$bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+  fi
+fi
+
+exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/omarchy-icloud-passwords"); from icp.vault.host import main; raise SystemExit(main())'
