@@ -19,8 +19,12 @@ BarWidget {
   property bool syncing: false
   property int failureCount: 0
   property double lastSuccess: 0
+  property double _nowTick: Date.now()
   property string lastError: ""
   property string _statusBuf: ""
+  property bool _statusExited: false
+  property bool _statusStreamDone: false
+  property int _statusExitCode: -1
 
   function close() {
     popupOpen = false
@@ -31,9 +35,9 @@ BarWidget {
     return raw.replace(/[<>&"'`\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 140)
   }
 
-  function formatRelativeSync(ts) {
+  function formatRelativeSync(ts, nowMs) {
     if (!ts || ts <= 0) return strings.t("label.never")
-    var diff = Math.max(0, Math.floor(Date.now() / 1000 - ts))
+    var diff = Math.max(0, Math.floor(nowMs / 1000 - ts))
     if (diff < 60) return strings.t("label.justNow")
     if (diff < 3600) return strings.t("label.minutesAgo").arg(Commons.I18n.formatNumber(Math.floor(diff / 60)))
     if (diff < 86400) return strings.t("label.hoursAgo").arg(Commons.I18n.formatNumber(Math.floor(diff / 3600)))
@@ -49,9 +53,40 @@ BarWidget {
     root.lastError = strings.t("status.unavailable")
   }
 
+  function _finalizeStatus() {
+    if (!root._statusExited || !root._statusStreamDone) return
+    var exitCode = root._statusExitCode
+    var text = root._statusBuf || ""
+    root._statusBuf = ""
+    root._nowTick = Date.now()
+    if (exitCode !== 0 || text.length === 0 || text.length > 16384) {
+      root.markStatusUnavailable()
+      return
+    }
+    try {
+      var data = JSON.parse(text)
+      if (!data || typeof data !== "object") {
+        root.markStatusUnavailable()
+        return
+      }
+      root.signedIn = data.signed_in === true
+      root.keyringLocked = data.keyring_locked === true
+      root.needsLogin = data.needs_login === true
+      root.failureCount = typeof data.failures === "number" ? Math.max(0, Math.floor(data.failures)) : 0
+      root.lastSuccess = typeof data.last_success === "number" && isFinite(data.last_success) ? data.last_success : 0
+      root.lastError = root.sanitizePlain(typeof data.last_error === "string" ? data.last_error : "")
+    } catch (e) {
+      root.markStatusUnavailable()
+    }
+  }
+
   function refreshStatus() {
+    root._nowTick = Date.now()
     if (!statusProc.running) {
       root._statusBuf = ""
+      root._statusExited = false
+      root._statusStreamDone = false
+      root._statusExitCode = -1
       statusProc.running = true
     }
   }
@@ -81,32 +116,17 @@ BarWidget {
     id: statusProc
     command: [root.icpBin, "status", "--json"]
     stdout: StdioCollector {
+      waitForEnd: true
       onStreamFinished: {
-        root._statusBuf = this.text || ""
+        root._statusBuf = String(text || "")
+        root._statusStreamDone = true
+        root._finalizeStatus()
       }
     }
     onExited: function(exitCode) {
-      var text = root._statusBuf || ""
-      root._statusBuf = ""
-      if (exitCode !== 0 || text.length === 0 || text.length > 16384) {
-        root.markStatusUnavailable()
-        return
-      }
-      try {
-        var data = JSON.parse(text)
-        if (!data || typeof data !== "object") {
-          root.markStatusUnavailable()
-          return
-        }
-        root.signedIn = data.signed_in === true
-        root.keyringLocked = data.keyring_locked === true
-        root.needsLogin = data.needs_login === true
-        root.failureCount = typeof data.failures === "number" ? Math.max(0, Math.floor(data.failures)) : 0
-        root.lastSuccess = typeof data.last_success === "number" && isFinite(data.last_success) ? data.last_success : 0
-        root.lastError = root.sanitizePlain(typeof data.last_error === "string" ? data.last_error : "")
-      } catch (e) {
-        root.markStatusUnavailable()
-      }
+      root._statusExitCode = exitCode
+      root._statusExited = true
+      root._finalizeStatus()
     }
   }
 
@@ -196,7 +216,7 @@ BarWidget {
 
       Text {
         textFormat: Text.PlainText
-        text: strings.t("label.lastSync").arg(root.formatRelativeSync(root.lastSuccess))
+        text: strings.t("label.lastSync").arg(root.formatRelativeSync(root.lastSuccess, root._nowTick))
         color: Qt.darker(Commons.Color.popups.text, 1.25)
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall

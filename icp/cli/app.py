@@ -643,6 +643,8 @@ def _join_and_sync(s: dict, device, anisette, username: str, password: str) -> i
         except (OctagonError, CloudKitError) as e:
             ui.err(f"sync failed: {e}")
             return 1
+        from .. import ratelimit
+        ratelimit.record_success(ratelimit.load())
         ui.out(f"Synced {n} credential(s) into the vault.")
         return 0
 
@@ -706,6 +708,8 @@ def _join_and_sync(s: dict, device, anisette, username: str, password: str) -> i
     except CloudKitError as e:
         ui.err(f"joined, but sync failed: {e}")
         return 1
+    from .. import ratelimit
+    ratelimit.record_success(ratelimit.load())
     ui.out(f"Joined the keychain. Synced {n} credential(s).")
     return 0
 
