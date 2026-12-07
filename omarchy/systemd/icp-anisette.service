@@ -1,0 +1,21 @@
+[Unit]
+Description=Local Anisette v3 server for iCloud Keychain (loopback-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/anisette-server --host 127.0.0.1 --port 6969
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6
+UnsetEnvironment=DBUS_SESSION_BUS_ADDRESS
+ReadWritePaths=%h/.config %h/.local/share
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -56,7 +56,7 @@ def _decode_key(stored: bytes | str | None) -> bytes | None:
     return key if len(key) == _KEY_SIZE else None
 
 
-def _key_from_secret_service(*, create: bool) -> bytes | None:
+def _key_from_secret_service(*, create: bool, allow_unlock: bool = True) -> bytes | None:
     try:
         import secretstorage
     except Exception:
@@ -64,9 +64,12 @@ def _key_from_secret_service(*, create: bool) -> bytes | None:
     try:
         conn = secretstorage.dbus_init()
         coll = secretstorage.get_default_collection(conn)
-        if coll.is_locked() and coll.unlock():
-            logger.warning("keyring unlock dismissed")
-            return None
+        if coll.is_locked():
+            if not allow_unlock:
+                raise SessionError("desktop keyring is locked")
+            if coll.unlock():
+                logger.warning("keyring unlock dismissed")
+                return None
         matches: list[bytes] = []
         unusable = False
         for item in coll.search_items(_ATTRS):
@@ -119,12 +122,12 @@ def _key_from_file(*, create: bool) -> bytes:
     return key
 
 
-def _master_key(*, create: bool = True) -> bytes:
+def _master_key(*, create: bool = True, allow_unlock: bool = True) -> bytes:
     if create:
         create = not any(f.exists() for f in (
             paths.session_file(), paths.vault_file(), paths.aliases_file(),
         ))
-    key = _key_from_secret_service(create=create)
+    key = _key_from_secret_service(create=create, allow_unlock=allow_unlock)
     return key if key is not None else _key_from_file(create=create)
 
 
@@ -144,9 +147,9 @@ def encrypt_blob(purpose: str, plaintext: bytes) -> bytes:
     return _BOX_MAGIC + bytes(nacl.secret.SecretBox(subkey).encrypt(plaintext))
 
 
-def decrypt_blob(purpose: str, ciphertext: bytes) -> bytes:
+def decrypt_blob(purpose: str, ciphertext: bytes, *, allow_unlock: bool = True) -> bytes:
     """Decrypt a blob for `purpose`. Accepts both v2 purpose-separated boxes and legacy v1 boxes."""
-    master = _master_key(create=False)
+    master = _master_key(create=False, allow_unlock=allow_unlock)
     if ciphertext.startswith(_BOX_MAGIC):
         subkey = _derive_subkey(master, purpose)
         return nacl.secret.SecretBox(subkey).decrypt(ciphertext[len(_BOX_MAGIC):])
@@ -163,13 +166,13 @@ def save(data: dict) -> None:
     paths.write_private_atomic(paths.session_file(), blob)
 
 
-def load() -> dict | None:
+def load(*, allow_unlock: bool = True) -> dict | None:
     f = paths.session_file()
     if not f.exists():
         return None
     raw = paths.read_private_bytes(f, max_bytes=_MAX_SESSION_BYTES)
     try:
-        data = json.loads(decrypt_blob("session", raw).decode("utf-8"))
+        data = json.loads(decrypt_blob("session", raw, allow_unlock=allow_unlock).decode("utf-8"))
     except (nacl.exceptions.CryptoError, ValueError) as e:
         raise SessionError(
             f"cannot decrypt {f} - the master key no longer matches it (the keyring entry was "

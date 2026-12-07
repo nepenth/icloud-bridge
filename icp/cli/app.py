@@ -742,7 +742,11 @@ def cmd_sync(args) -> int:
             ui.err(f"skipped: {why}")
             return EXIT_SKIPPED
         ratelimit.record_attempt(state)
-        s = session.load()
+        try:
+            s = session.load(allow_unlock=not background)
+        except SessionError as e:
+            ui.err(f"skipped: {e}")
+            return EXIT_SKIPPED
         if not s:
             ui.err("not signed in - run: icp login")
             return 1
@@ -801,14 +805,20 @@ def cmd_status(args) -> int:
     now = time.time()
     vault = paths.vault_file()
     signed_in = False
+    keyring_locked = False
     try:
-        sess = session.load()
+        sess = session.load(allow_unlock=False)
         signed_in = bool(sess and (sess.get("mme") or {}).get("mmeAuthToken"))
+    except SessionError as e:
+        if "locked" in str(e).lower():
+            keyring_locked = True
+        signed_in = False
     except Exception:
         signed_in = False
 
     out = {
         "signed_in": signed_in,
+        "keyring_locked": keyring_locked,
         "last_success": st.get("last_success"),
         "last_attempt": st.get("last_attempt"),
         "next_allowed": (max(st.get("next_allowed", 0),

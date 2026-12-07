@@ -146,9 +146,16 @@ login    sign in, join your iCloud Keychain, and download your passwords
 show     browse and search your passwords and Hide My Email addresses
 sync     refresh your passwords now (--background for unattended runs, --force)
 status   last sync, next allowed sync, whether a login is needed (--json)
+config   view or persist settings (~/.config/icp/config.json: anisette_url, require_keyring)
 diag     read-only diagnostics: zones, groups (counts only, no secrets)
-logout   sign out (use --wipe-device to also forget this device)
+logout   shred local session, encrypted caches, and master key (--wipe-device, --keep-key)
 ```
+
+## Omarchy Linux & Hardened Chrome Setup
+
+This fork includes a security-hardened extension/host/vault stack (closed Shadow DOM autofill with clickjacking protection, HTTPS-only top-frame scope, two-step least-privilege native protocol, public-suffix domain isolation, domain-separated HKDF vault encryption, and sensitive Wayland clipboard auto-clear) plus first-class Omarchy Linux integration (systemd user units, floating TUI launcher, and Quickshell bar widget).
+
+See [omarchy/README.md](omarchy/README.md) for the Omarchy + Chrome setup guide.
 
 ## Credits
 
