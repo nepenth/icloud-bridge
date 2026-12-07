@@ -1,7 +1,23 @@
 """Terminal output and prompt helpers. Normal output goes to stdout; progress/warnings/errors
 go to stderr so `icp ... > file` captures only the result."""
+
+from __future__ import annotations
+
 import getpass
 import sys
+import unicodedata
+
+
+def sanitize(text: str) -> str:
+    """Strip C0/C1 control characters, ANSI escape sequences, and Unicode format/bidi controls."""
+    out = []
+    for ch in str(text):
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf") or ord(ch) == 0x7F:
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def out(msg: str = "") -> None:
@@ -13,11 +29,11 @@ def step(msg: str) -> None:
 
 
 def warn(msg: str) -> None:
-    print(f"warning: {msg}", file=sys.stderr)
+    print(f"warning: {sanitize(msg)}", file=sys.stderr)
 
 
 def err(msg: str) -> None:
-    print(f"error: {msg}", file=sys.stderr)
+    print(f"error: {sanitize(msg)}", file=sys.stderr)
 
 
 def ask(msg: str) -> str:

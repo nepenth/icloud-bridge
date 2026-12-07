@@ -8,11 +8,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 
 import requests
 import srp._pysrp as srp
 
 from ..errors import AppleError
+from .icloud import is_trusted_apple_url
 
 srp.rfc5054_enable()
 srp.no_username_in_x()
@@ -25,9 +27,13 @@ ICLOUD_ORIGIN = "https://www.icloud.com"
 WIDGET_KEY = "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d"
 
 _USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
-              "(KHTML, like Gecko) Version/18.3.1 Safari/605.1.15")
+               "(KHTML, like Gecko) Version/18.3.1 Safari/605.1.15")
 
 _SRP_N_LEN = 256  # 2048-bit group -> 256-byte fixed-width values on the wire
+MIN_SRP_ITERATIONS = 10_000
+MAX_SRP_ITERATIONS = 1_000_000
+_FRAME_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_TWOFA_CODE_RE = re.compile(r"^\d{6}$")
 
 # Response headers Apple uses to thread session state across calls -> our session_data keys.
 _HEADER_DATA = {
@@ -42,6 +48,12 @@ _HEADER_DATA = {
 
 class WebAuthError(AppleError):
     pass
+
+
+def _sanitize_msg(value) -> str:
+    s = str(value or "")
+    cleaned = "".join(ch if ch.isprintable() and ord(ch) >= 0x20 else " " for ch in s)
+    return " ".join(cleaned.split())[:200]
 
 
 def _derive_password_key(password: str, salt: bytes, iterations: int, protocol: str) -> bytes:
@@ -59,7 +71,7 @@ def _reason(data) -> str | None:
     reason = data.get("errorMessage") or data.get("reason") or data.get("errorReason")
     if not reason and isinstance(data.get("error"), str):
         reason = data["error"]
-    return reason
+    return _sanitize_msg(reason) if reason else None
 
 
 class WebAuthSession:
@@ -68,14 +80,25 @@ class WebAuthSession:
     per-session `auth-<uuid>` threaded through the OAuth headers - generate once, persist, reuse."""
 
     def __init__(self, frame_tag: str, session_data: dict | None = None,
-                cookies: dict | None = None):
+                 cookies: dict | None = None):
+        if not isinstance(frame_tag, str) or not _FRAME_TAG_RE.fullmatch(frame_tag):
+            raise WebAuthError("invalid frame_tag format")
         self.frame_tag = frame_tag
-        self.session_data = dict(session_data or {})
+        self.session_data = {
+            k: v for k, v in dict(session_data or {}).items()
+            if isinstance(k, str) and (not isinstance(v, str) or ("\r" not in v and "\n" not in v))
+        }
         self.needs_2fa = False
         self.http = requests.Session()
+        self.http.trust_env = False
         self.http.headers["User-Agent"] = _USER_AGENT
-        if cookies:
-            requests.utils.add_dict_to_cookiejar(self.http.cookies, cookies)
+        if cookies and isinstance(cookies, dict):
+            safe_cookies = {
+                str(k): str(v) for k, v in cookies.items()
+                if isinstance(k, str) and isinstance(v, str)
+                and "\r" not in k and "\n" not in k and "\r" not in v and "\n" not in v
+            }
+            requests.utils.add_dict_to_cookiejar(self.http.cookies, safe_cookies)
 
     def export(self) -> dict:
         return {"frame_tag": self.frame_tag, "session_data": self.session_data,
@@ -117,18 +140,20 @@ class WebAuthSession:
 
     def _capture(self, resp: requests.Response) -> None:
         for header, key in _HEADER_DATA.items():
-            if resp.headers.get(header):
-                self.session_data[key] = resp.headers[header]
+            val = resp.headers.get(header)
+            if val and "\r" not in val and "\n" not in val:
+                self.session_data[key] = val
 
     def _get(self, url: str, *, headers: dict, params: dict | None = None) -> requests.Response:
-        resp = self.http.get(url, headers=headers, params=params, timeout=20)
+        resp = self.http.get(url, headers=headers, params=params, timeout=20, allow_redirects=False)
         self._capture(resp)
         return resp
 
     def _post(self, url: str, *, headers: dict, params: dict | None = None,
               body: dict | None = None) -> requests.Response:
         data = json.dumps(body) if body is not None else None
-        resp = self.http.post(url, headers=headers, params=params, data=data, timeout=20)
+        resp = self.http.post(url, headers=headers, params=params, data=data, timeout=20,
+                              allow_redirects=False)
         self._capture(resp)
         return resp
 
@@ -168,7 +193,7 @@ class WebAuthSession:
         reason = _reason(data)
         if data is None or reason or not resp.ok:
             raise WebAuthError(f"SRP init failed (HTTP {resp.status_code}): "
-                               f"{reason or resp.reason}")
+                               f"{reason or _sanitize_msg(resp.reason)}")
         return data
 
     def signin(self, username: str, password: str, trust_token: str | None = None) -> None:
@@ -182,9 +207,20 @@ class WebAuthSession:
         a_bytes = usr.A.to_bytes(_SRP_N_LEN, "big")
         init = self._srp_init(username, a_bytes)
 
-        salt = base64.b64decode(init["salt"])
-        b_bytes = base64.b64decode(init["b"])
-        usr.p = _derive_password_key(password, salt, init["iteration"], init["protocol"])
+        protocol = init.get("protocol")
+        if protocol not in ("s2k", "s2k_fo"):
+            raise WebAuthError(f"unsupported SRP protocol: {_sanitize_msg(protocol)}")
+        iterations = init.get("iteration")
+        if (not isinstance(iterations, int) or isinstance(iterations, bool)
+                or iterations < MIN_SRP_ITERATIONS or iterations > MAX_SRP_ITERATIONS):
+            raise WebAuthError(f"rejected SRP iteration count: {iterations!r}")
+        try:
+            salt = base64.b64decode(init["salt"], validate=True)
+            b_bytes = base64.b64decode(init["b"], validate=True)
+        except Exception as e:
+            raise WebAuthError("invalid SRP salt or server public B") from e
+
+        usr.p = _derive_password_key(password, salt, iterations, protocol)
         m1 = usr.process_challenge(salt, b_bytes)
         if m1 is None:
             raise WebAuthError("SRP challenge processing failed (invalid server-supplied B)")
@@ -199,19 +235,19 @@ class WebAuthSession:
         if resp.status_code == 409:
             self.needs_2fa = True
             return
-        self.needs_2fa = False
         if resp.ok:
+            self.needs_2fa = False
             return
         data = self._json_or_none(resp)
         raise WebAuthError(f"sign-in failed (HTTP {resp.status_code}): "
-                           f"{_reason(data) or resp.reason}")
+                           f"{_reason(data) or _sanitize_msg(resp.reason)}")
 
     def request_push_notification(self) -> None:
         """PUT .../verify/trusteddevice/securitycode - explicitly pushes a 2FA code to trusted
         devices. Required because idmsa's SRP 409 no longer auto-triggers the push; call once
         right after `signin()` reports `needs_2fa`, before prompting for a code."""
         resp = self.http.put(f"{AUTH_ENDPOINT}/verify/trusteddevice/securitycode",
-                             headers=self._auth_headers(), timeout=20)
+                             headers=self._auth_headers(), timeout=20, allow_redirects=False)
         self._capture(resp)
         if not resp.ok:
             raise WebAuthError(f"could not request a 2FA push (HTTP {resp.status_code})")
@@ -219,12 +255,16 @@ class WebAuthSession:
     def submit_2fa(self, code: str) -> None:
         """POST the 6-digit HSA2 code shown on a trusted device, then request the browser
         be trusted so future logins reuse the trust token instead of re-prompting."""
+        if (not isinstance(code, str) or "\r" in code or "\n" in code
+                or not _TWOFA_CODE_RE.fullmatch(code.strip())):
+            raise WebAuthError("invalid 2FA code format (expected 6 digits)")
         resp = self._post(f"{AUTH_ENDPOINT}/verify/trusteddevice/securitycode",
-                          headers=self._auth_headers(), body={"securityCode": {"code": code}})
+                          headers=self._auth_headers(),
+                          body={"securityCode": {"code": code.strip()}})
         data = self._json_or_none(resp)
         if not resp.ok:
             raise WebAuthError(f"2FA code rejected (HTTP {resp.status_code}): "
-                               f"{_reason(data) or resp.reason}")
+                               f"{_reason(data) or _sanitize_msg(resp.reason)}")
         trust = self._get(f"{AUTH_ENDPOINT}/2sv/trust", headers=self._auth_headers())
         if not trust.ok:
             raise WebAuthError(f"could not trust the session (HTTP {trust.status_code})")
@@ -234,9 +274,9 @@ class WebAuthSession:
         """POST .../accountLogin using the session token from signin(). Returns the parsed
         account payload (dsInfo, webservices, hsaChallengeRequired/hsaTrustedBrowser)."""
         body = {"accountCountryCode": self.session_data.get("account_country"),
-               "dsWebAuthToken": self.session_data.get("session_token"),
-               "extended_login": True,
-               "trustToken": self.session_data.get("trust_token", "")}
+                "dsWebAuthToken": self.session_data.get("session_token"),
+                "extended_login": True,
+                "trustToken": self.session_data.get("trust_token", "")}
         resp = self._post(f"{SETUP_ENDPOINT}/accountLogin", headers=self._setup_headers(),
                           body=body)
         data = self._json_or_none(resp)
@@ -245,22 +285,34 @@ class WebAuthSession:
         reason = _reason(data)
         if reason or not resp.ok:
             raise WebAuthError(f"accountLogin failed (HTTP {resp.status_code}): "
-                               f"{reason or resp.reason}")
+                               f"{reason or _sanitize_msg(resp.reason)}")
         return data
 
 
 def hsa_challenge_required(account_data: dict) -> bool:
-    """True if accountLogin still needs a 2FA code (a stale saved session accountLogin accepted
-    but idmsa no longer treats as a trusted browser)."""
-    ds = account_data.get("dsInfo") or {}
-    return ds.get("hsaVersion", 0) == 2 and (
-        account_data.get("hsaChallengeRequired", False)
-        or not account_data.get("hsaTrustedBrowser", False))
+    """True if accountLogin still needs a 2FA code. Fails closed when dsInfo is missing."""
+    if not isinstance(account_data, dict):
+        return True
+    ds = account_data.get("dsInfo")
+    if not isinstance(ds, dict):
+        return True
+    if account_data.get("hsaChallengeRequired", False):
+        return True
+    if ds.get("hsaVersion") == 2 and not account_data.get("hsaTrustedBrowser", False):
+        return True
+    return False
 
 
 def extract_webservices(account_data: dict) -> dict:
-    """Flatten accountLogin's webservices map to {name: url}, e.g. 'premiummailsettings' -
-    the service the device auth path's get_account_settings map never includes."""
+    """Flatten accountLogin's webservices map to {name: url}, allowing only trusted HTTPS Apple
+    service URLs."""
     ws = account_data.get("webservices") or {}
-    return {name: v["url"] for name, v in ws.items()
-            if isinstance(v, dict) and v.get("url") and v.get("status") != "off"}
+    if not isinstance(ws, dict):
+        return {}
+    return {
+        name: v["url"]
+        for name, v in ws.items()
+        if isinstance(v, dict)
+        and v.get("status") != "off"
+        and is_trusted_apple_url(v.get("url"))
+    }

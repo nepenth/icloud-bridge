@@ -1,4 +1,4 @@
-"""HTTPS transport with Apple Root CA trust."""
+"""HTTPS transport with Apple Root CA trust, TLS 1.2+ floor, and thread-local sessions."""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ UKqK1drk/NAJBzewdXUh
 
 def _build_context() -> ssl.SSLContext:
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_verify_locations(cafile=requests.certs.where())
     context.load_verify_locations(cadata=APPLE_ROOT_CA_PEM)
     return context
@@ -60,25 +61,28 @@ class _AppleTLSAdapter(HTTPAdapter):
         return super().proxy_manager_for(proxy, **proxy_kwargs)
 
 
-_session: requests.Session | None = None
-_session_lock = threading.Lock()
+_local = threading.local()
+
+
+def _new_session() -> requests.Session:
+    configured = requests.Session()
+    configured.trust_env = False
+    configured.mount("https://", _AppleTLSAdapter(_build_context()))
+    return configured
 
 
 def session() -> requests.Session:
-    global _session
-    if _session is None:
-        with _session_lock:
-            if _session is None:
-                configured = requests.Session()
-                configured.mount("https://", _AppleTLSAdapter(_build_context()))
-                _session = configured
-    return _session
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _new_session()
+        _local.session = s
+    return s
 
 
 def request_once(method: str, url: str, **kwargs):
-    """Send a request without connection reuse."""
-    configured = requests.Session()
-    configured.mount("https://", _AppleTLSAdapter(_build_context()))
+    """Send a request without connection reuse (redirects disabled by default)."""
+    kwargs.setdefault("allow_redirects", False)
+    configured = _new_session()
     try:
         response = configured.request(method, url, **kwargs)
         _ = response.content
@@ -88,12 +92,15 @@ def request_once(method: str, url: str, **kwargs):
 
 
 def get(url, **kwargs):
+    kwargs.setdefault("allow_redirects", False)
     return session().get(url, **kwargs)
 
 
 def post(url, **kwargs):
+    kwargs.setdefault("allow_redirects", False)
     return session().post(url, **kwargs)
 
 
 def put(url, **kwargs):
+    kwargs.setdefault("allow_redirects", False)
     return session().put(url, **kwargs)

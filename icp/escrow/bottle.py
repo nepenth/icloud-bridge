@@ -7,8 +7,9 @@ See RESEARCH.md "escrow/bottle.py" for the HKDF/AES-GCM derivation chain and vou
 from __future__ import annotations
 
 import dataclasses
+import hmac
 
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -26,6 +27,7 @@ _P384_ORDER = int(
 _HKDF_INFO_SYM = b"Escrow Symmetric Key"
 _HKDF_INFO_SIGNING = b"Escrow Signing Private Key"
 _HKDF_INFO_ENCRYPTION = b"Escrow Encryption Private Key"
+_EXPECTED_X963_PRIV_LEN = 145  # 0x04 || X(48) || Y(48) || D(48)
 
 
 class EscrowError(AppleError):
@@ -34,13 +36,22 @@ class EscrowError(AppleError):
 
 def parse_ot_private_key(raw: bytes) -> bytes:
     """OTPrivateKey{ keyType(1), keyData(2) } -> keyData (X9.63 EC private)."""
+    if not raw:
+        raise EscrowError("missing OTPrivateKey blob")
     return first(decode_fields(raw), 2, b"")
 
 
 def parse_ot_internal_bottle(raw: bytes) -> tuple[bytes, bytes]:
     """OTInternalBottle{ signingKey(3), encryptionKey(4) } -> (signing X9.63, encryption X9.63)."""
     f = decode_fields(raw)
-    return parse_ot_private_key(first(f, 3)), parse_ot_private_key(first(f, 4))
+    sig_raw, enc_raw = first(f, 3), first(f, 4)
+    if not sig_raw or not enc_raw:
+        raise EscrowError("OTInternalBottle missing signing or encryption key")
+    signing_x963 = parse_ot_private_key(sig_raw)
+    encryption_x963 = parse_ot_private_key(enc_raw)
+    if len(signing_x963) != _EXPECTED_X963_PRIV_LEN or len(encryption_x963) != _EXPECTED_X963_PRIV_LEN:
+        raise EscrowError("OTInternalBottle keyData has invalid X9.63 length")
+    return signing_x963, encryption_x963
 
 
 @dataclasses.dataclass
@@ -56,7 +67,10 @@ class OTBottle:
     @classmethod
     def parse(cls, raw: bytes) -> "OTBottle":
         f = decode_fields(raw)
-        cf = decode_fields(first(f, 12))
+        cf_raw = first(f, 12)
+        if not cf_raw:
+            raise EscrowError("OTBottle missing ciphertext container")
+        cf = decode_fields(cf_raw)
         return cls(
             escrowed_signing_key=first(f, 8, b""),
             escrowed_encryption_key=first(f, 9, b""),
@@ -88,6 +102,13 @@ def derive_ec_private_key(entropy: bytes, adsid: str, info: bytes) -> ec.Ellipti
     return ec.derive_private_key(d, ec.SECP384R1())
 
 
+def _spki(priv: ec.EllipticCurvePrivateKey) -> bytes:
+    return priv.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+
+
 @dataclasses.dataclass
 class RecoveredIdentity:
     peer_id: str
@@ -97,6 +118,8 @@ class RecoveredIdentity:
     def make_voucher(self, beneficiary_peer_id: str, reason: int = 1) -> SignedBlob:
         """Sign a Voucher{reason, beneficiary, sponsor=self} with the recovered signing key -
         the credential our new peer presents to joinWithVoucher."""
+        if not self.peer_id or not beneficiary_peer_id:
+            raise EscrowError("cannot sign voucher with empty peer ID")
         info = encode_voucher(reason, beneficiary_peer_id, self.peer_id)
         sig = self.signing_key.sign_sha384(
             ok._prefixed_data(info, ok.VOUCHER_SIG_TYPE))
@@ -104,8 +127,25 @@ class RecoveredIdentity:
 
 
 def recover_identity(bottle: OTBottle, entropy: bytes, adsid: str) -> RecoveredIdentity:
-    """Decrypt an OTBottle with the escrow entropy -> the recovered old peer's P-384 keys.
-    Wrong entropy/adsid derives the wrong symmetric key and the AES-GCM tag check rejects it."""
+    """Verify the bottle's escrowed SPKI public keys against the derived entropy keys, then
+    decrypt the OTBottle into the recovered old peer's P-384 keys."""
+    if not bottle.peer_id:
+        raise EscrowError("OTBottle missing peer_id")
+    if not bottle.iv or not bottle.ct or len(bottle.auth_code) != 16:
+        raise EscrowError("OTBottle missing IV, ciphertext, or 16-byte GCM tag")
+
+    # Pre-decrypt verification: both escrowed SPKIs are mandatory and must match HKDF derivations.
+    if not bottle.escrowed_signing_key or not bottle.escrowed_encryption_key:
+        raise EscrowError("OTBottle missing escrowed signing or encryption SPKI")
+    derived_sig_spki = _spki(derive_ec_private_key(entropy, adsid, _HKDF_INFO_SIGNING))
+    if (len(derived_sig_spki) != len(bottle.escrowed_signing_key)
+            or not hmac.compare_digest(derived_sig_spki, bottle.escrowed_signing_key)):
+        raise EscrowError("bottle escrowed signing key mismatch")
+    derived_enc_spki = _spki(derive_ec_private_key(entropy, adsid, _HKDF_INFO_ENCRYPTION))
+    if (len(derived_enc_spki) != len(bottle.escrowed_encryption_key)
+            or not hmac.compare_digest(derived_enc_spki, bottle.escrowed_encryption_key)):
+        raise EscrowError("bottle escrowed encryption key mismatch")
+
     key = derive_symmetric_key(entropy, adsid)
     try:
         plaintext = AESGCM(key).decrypt(bottle.iv, bottle.ct + bottle.auth_code, None)

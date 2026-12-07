@@ -215,12 +215,24 @@ class _Anis:
 
 class GatedTests(unittest.TestCase):
     def test_recover_refuses_without_confirmation(self):
-        rec = es.EscrowRecovery("https://example", "me@icloud.com", "PET", _Anis())
+        rec = es.EscrowRecovery("https://p99-escrowproxy.icloud.com", "me@icloud.com", "PET", _Anis())
         with self.assertRaises(es.EscrowGateError):
             rec.try_recover_escrow("label", b"123456")  # confirm_irreversible defaults False
 
+    def test_rejects_untrusted_escrow_hosts(self):
+        for bad in ("http://p99-escrowproxy.icloud.com", "https://evil.example",
+                    "https://icloud.com.evil.example"):
+            with self.assertRaises(es.EscrowGateError):
+                es.EscrowRecovery(bad, "me@icloud.com", "PET", _Anis())
+
+    def test_invoke_refuses_irreversible_commands_without_confirm(self):
+        rec = es.EscrowRecovery("https://p99-escrowproxy.icloud.com", "me@icloud.com", "PET", _Anis())
+        for cmd in ("recover", "delete", "enroll"):
+            with self.assertRaises(es.EscrowGateError):
+                rec._invoke(cmd, {"command": cmd.upper()})
+
     def test_request_builder_shape(self):
-        rec = es.EscrowRecovery("https://h/", "me@icloud.com", "PET", _Anis())
+        rec = es.EscrowRecovery("https://p99-escrowproxy.icloud.com/", "me@icloud.com", "PET", _Anis())
         req = rec._request("srp_init", "the-label", "TXN", blob="QUJD")
         # The body `command` is the serde SCREAMING_SNAKE_CASE form, NOT the PascalCase variant
         # name and NOT the lowercase URL slug.
@@ -239,7 +251,7 @@ class GatedTests(unittest.TestCase):
             "get_club_cert": "GETCLUB", "enroll": "ENROLL", "delete": "DELETE"})
 
     def test_headers_include_anisette_and_plist_content_type(self):
-        rec = es.EscrowRecovery("https://h", "e", "p", _Anis())
+        rec = es.EscrowRecovery("https://p99-escrowproxy.icloud.com", "e", "p", _Anis())
         h = rec._headers()
         # Content-Type is the typo-looking `plst`, not `plist`; the body is
         # an XML plist, not JSON.
@@ -266,7 +278,7 @@ class GatedTests(unittest.TestCase):
         # EscrowRequest #[serde(rename_all="camelCase")] with an explicit override making the
         # transaction-uuid key `transactionUUID` (all-caps UUID), NOT `transactionUuid`.
         # version is the integer 1.
-        rec = es.EscrowRecovery("https://h", "me@icloud.com", "PET", _Anis())
+        rec = es.EscrowRecovery("https://p99-escrowproxy.icloud.com", "me@icloud.com", "PET", _Anis())
         req = rec._request("srp_init", "the-label", "TXN-ABC", blob="QUJD")
         self.assertEqual(set(req), {"command", "label", "transactionUUID",
                                     "userActionLabel", "version", "blob"})
@@ -317,7 +329,7 @@ class GatedTests(unittest.TestCase):
         # base64 XML plist.
         import base64
         import plistlib
-        rec = es.EscrowRecovery("https://h", "e", "p", _Anis())
+        rec = es.EscrowRecovery("https://p99-escrowproxy.icloud.com", "e", "p", _Anis())
         meta = {"serial": "C02XYZ", "build": "22F8", "bottleID": "B1", "passcode_generation": 3}
         captured = {}
 

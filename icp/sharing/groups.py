@@ -6,7 +6,7 @@ import logging
 import struct
 import time
 
-from ..proto.codec import Writer, decode_fields, first, first_str
+from ..proto.codec import ProtoError, Writer, decode_fields, first, first_str
 from ..transport import ckks, cloudkit
 from . import pcs
 
@@ -66,7 +66,10 @@ def _fetch_records(transport, zone_raw: bytes) -> list[dict]:
         for change in f.get(1, []):
             rec = first(decode_fields(change), 5)
             if rec is not None:
-                out.append(_parse_record(rec))
+                try:
+                    out.append(_parse_record(rec))
+                except (ProtoError, ValueError, UnicodeDecodeError):
+                    continue
         continuation = first(f, 2)
         if first(f, 4) != 1 or not continuation:
             break
@@ -74,7 +77,12 @@ def _fetch_records(transport, zone_raw: bytes) -> list[dict]:
 
 
 def _double(v) -> float:
-    return struct.unpack("<d", v.to_bytes(8, "little"))[0] if isinstance(v, int) else 0.0
+    if not isinstance(v, int) or isinstance(v, bool):
+        return 0.0
+    try:
+        return struct.unpack("<d", (v & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little"))[0]
+    except (OverflowError, struct.error):
+        return 0.0
 
 
 def sharing_item_to_keychain(payload: bytes) -> dict | None:
@@ -157,9 +165,17 @@ def fetch_groups(record: dict, device, anisette, keychain_items: list[dict]) -> 
         continuation = page.get("continuation_token")
         if page.get("status") == 2 or not continuation:
             break
-    deleted = {z["name"] for z in zones if z.get("change_type") == 2}
-    live = {z["name"]: z for z in zones
-            if z["name"].startswith("group-") and z["name"] not in deleted}
+
+    # Apply zone change events in order so delete-then-recreate preserves the live group.
+    live: dict[str, dict] = {}
+    for z in zones:
+        zname = z.get("name") or ""
+        if not zname.startswith("group-"):
+            continue
+        if z.get("change_type") == 2:
+            live.pop(zname, None)
+        else:
+            live[zname] = z
 
     keychain_keys = pcs.keychain_key_index(keychain_items)
     groups = []
@@ -168,7 +184,8 @@ def fetch_groups(record: dict, device, anisette, keychain_items: list[dict]) -> 
         try:
             idents, default_keys = _open_zone(transport, zone, keychain_keys)
             records = _fetch_records(transport, zone["raw"])
-        except (pcs.PCSError, cloudkit.CloudKitError, ValueError, IndexError, StopIteration) as e:
+        except (pcs.PCSError, cloudkit.CloudKitError, ProtoError, ValueError,
+                IndexError, StopIteration, RecursionError, OverflowError, UnicodeDecodeError) as e:
             log.warning("shared group %s: cannot open (%s)", name, type(e).__name__)
             continue
         group = {"id": name.removeprefix("group-"), "name": "", "items": []}
@@ -184,7 +201,8 @@ def fetch_groups(record: dict, device, anisette, keychain_items: list[dict]) -> 
                     item = sharing_item_to_keychain(payload) if payload else None
                     if item:
                         group["items"].append(item)
-            except (pcs.PCSError, ValueError, IndexError, StopIteration) as e:
+            except (pcs.PCSError, ProtoError, ValueError, IndexError,
+                    StopIteration, RecursionError, OverflowError, UnicodeDecodeError) as e:
                 log.warning("shared group %s: skipped a record (%s)", name, type(e).__name__)
         groups.append(group)
     return groups

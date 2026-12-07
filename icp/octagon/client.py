@@ -31,6 +31,9 @@ FLEXIBLE_POLICY_HASH = "SHA256:OIzjC3WyLGrM8GAd/EyIfVzTJdYmcGoKPFdQeWeRZTY="
 PEER_MODEL_ID = "MacBookPro18,3"
 PEER_OS_VERSION = "macOS 13.4.1 (22F8)"
 
+_MAX_REASONABLE_CLOCK = 1 << 40
+_REQUIRED_SYNC_ZONES = frozenset({"Passwords", "Manatee"})
+
 
 def is_joined(record: dict) -> bool:
     oct_state = record.get("octagon") or {}
@@ -38,15 +41,7 @@ def is_joined(record: dict) -> bool:
 
 
 def ensure_peer_identity(record: dict, device, *, clock: int = 1) -> dict:
-    """Generate (once) and persist the Octagon self-peer into the session `record`.
-
-    Stores the two P-384 private keys + the signed permanent/stable/dynamic blobs and the
-    peerID, so a later sync reuses the same identity. Returns record['octagon'].
-
-    The stored stableInfo/dynamicInfo here are an initial form (prevailing policy constants,
-    clock=1, trusts only self); the live join REGENERATES + re-signs both from the fetchChanges
-    trust state (`build_join_peer`), as the real client does.
-    """
+    """Generate (once) and persist the Octagon self-peer into the session `record`."""
     oct_state = record.get("octagon")
     if oct_state and oct_state.get("peer_id"):
         return oct_state
@@ -82,20 +77,74 @@ def load_peer_keys(oct_state: dict) -> ok.PeerKeySet:
     return ok.PeerKeySet.from_storage(oct_state["keys"])
 
 
-def trust_from_changes(changes: dict, sponsor_peer_id: str) -> tuple[list[str], int, int]:
+def trust_from_changes(changes: dict, sponsor_peer_id: str,
+                       *, sponsor_signing_spki: bytes | None = None
+                       ) -> tuple[list[str], int, int]:
     """From a fetchChanges result, derive (sponsor's included peerIDs, next stable clock,
-    next dynamic clock) for building our joining peer."""
+    next dynamic clock) for building our joining peer.
+
+    When `sponsor_signing_spki` is supplied (the live escrow-join path), every peer clock and the
+    sponsor's dynamicInfo MUST pass P-384 ECDSA verification; any failure on the sponsor aborts.
+    """
+    strict = sponsor_signing_spki is not None
     stable_clocks = [0]
     sponsor_includeds: list[str] = []
     sponsor_dyn_clock = 0
+    sponsor_verified = False
+
     for p in changes.get("peers", []):
+        peer_hash = p.get("hash") or ""
+        is_sponsor = peer_hash == sponsor_peer_id
+        signing_spki: bytes | None = None
+
+        perm = p.get("permanent_info")
+        if perm is not None:
+            signing_spki = ok.verify_permanent_info(peer_hash, perm.info, perm.sig)
+            if signing_spki is None:
+                if is_sponsor and strict:
+                    raise OctagonError("sponsor permanent_info failed signature verification")
+                log.warning("skipping peer with invalid permanent_info signature")
+                continue
+
+        if is_sponsor and sponsor_signing_spki is not None:
+            if signing_spki is not None and signing_spki != sponsor_signing_spki:
+                raise OctagonError("sponsor permanent_info signing key mismatch in fetchChanges")
+            signing_spki = sponsor_signing_spki
+
         si = p.get("stable_info")
         if si is not None:
-            stable_clocks.append(ok.parse_stable_info_data(si.info).get("clock", 0))
-        if p.get("hash") == sponsor_peer_id and p.get("dynamic_info") is not None:
-            di = ok.parse_dynamic_info_data(p["dynamic_info"].info)
+            if signing_spki is not None:
+                if not ok.verify_signed_blob(signing_spki, ok.STABLE_INFO_SIG_TYPE, si.info, si.sig):
+                    if is_sponsor:
+                        raise OctagonError("sponsor stable_info failed signature verification")
+                    continue
+            elif strict:
+                continue  # ignore unverified peer clocks during live join
+            try:
+                clk = int(ok.parse_stable_info_data(si.info).get("clock", 0))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if 0 <= clk <= _MAX_REASONABLE_CLOCK:
+                stable_clocks.append(clk)
+
+        if is_sponsor and p.get("dynamic_info") is not None:
+            di_blob = p["dynamic_info"]
+            if signing_spki is not None:
+                if not ok.verify_signed_blob(signing_spki, ok.DYNAMIC_INFO_SIG_TYPE,
+                                             di_blob.info, di_blob.sig):
+                    raise OctagonError("sponsor dynamic_info failed signature verification")
+                sponsor_verified = True
+            elif strict:
+                raise OctagonError("cannot verify sponsor dynamic_info without signing key")
+            di = ok.parse_dynamic_info_data(di_blob.info)
+            dyn_clk = int(di.get("clock", 0))
+            if not (0 <= dyn_clk <= _MAX_REASONABLE_CLOCK):
+                raise OctagonError("sponsor dynamic_info clock out of bounds")
             sponsor_includeds = di.get("included", [])
-            sponsor_dyn_clock = di.get("clock", 0)
+            sponsor_dyn_clock = dyn_clk
+
+    if strict and not sponsor_verified:
+        raise OctagonError("sponsor peer missing or unverified in fetchChanges")
     return sponsor_includeds, max(stable_clocks) + 1, sponsor_dyn_clock + 1
 
 
@@ -103,8 +152,7 @@ def build_join_peer(oct_state: dict, keys: ok.PeerKeySet, voucher: cf.SignedBlob
                     included_peer_ids: list[str], stable_clock: int, dynamic_clock: int,
                     serial: str) -> bytes:
     """Regenerate + re-sign stableInfo (prevailing policy) and dynamicInfo (sponsor's trusted
-    peers + self), then encode the CuttlefishPeer for joinWithVoucher. The permanentInfo is the
-    fixed identity; the other two are fresh at join time, as the real client does."""
+    peers + self), then encode the CuttlefishPeer for joinWithVoucher."""
     our_peer_id = oct_state["peer_id"]
     stable = ok.build_stable_info(
         keys, clock=stable_clock,
@@ -133,7 +181,7 @@ def decrypt_to_vault(records_by_type: dict, oct_state: dict, tlks: dict | None =
     if shared is not None:
         try:
             groups = shared(items)
-        except (AppleError, ValueError, IndexError) as e:
+        except (AppleError, ValueError, IndexError, RecursionError, OverflowError, UnicodeDecodeError) as e:
             log.warning("shared password groups skipped: %s", type(e).__name__)
             groups = []
         for g in groups:
@@ -175,7 +223,6 @@ class OctagonClient:
         self.adsid = record.get("dsid") or ""   # the GUID adsid (escrow key derivation)
         if not self.ck_token:
             raise OctagonError("no cloudKitToken in session - run `icp login` first")
-        # x-cloudkit-userid = per-container cloudKitUserId from ckAppInit (NOT the dsid -> 401). Cached.
         self.user_id = mme.get("cloudKitUserId")
         if not self.user_id:
             if not self.mme_token:
@@ -184,7 +231,7 @@ class OctagonClient:
                 cloudkit.CUTTLEFISH_CONTAINER, cloudkit.CUTTLEFISH_BUNDLE,
                 self.mme_dsid, self.mme_token, anisette)
             mme["cloudKitUserId"] = self.user_id
-            record["mme"] = mme   # persisted by the caller's next session.save
+            record["mme"] = mme
         dev = cloudkit.DeviceConfig(
             device_uuid=getattr(device, "device_id", ""),
             serial=getattr(device, "serial", "") or "0000000000",
@@ -218,8 +265,9 @@ class OctagonClient:
         return out
 
     def sync_keychain(self, zones=ckks.KEYCHAIN_ZONES) -> dict:
-        """Fetch every keychain zone's records (live) and group them by CKKS type. A missing or
-        empty zone is skipped rather than failing the whole sync."""
+        """Fetch every keychain zone's records (live) and group them by CKKS type.
+        Optional/unused zones are skipped on CloudKitError, but failure on a critical zone
+        (Passwords) raises so an existing vault is never overwritten with a partial snapshot."""
         grouped: dict[str, list] = {}
         for zone in zones:
             zid = ckks.record_zone_identifier(zone, self.user_id)
@@ -235,20 +283,13 @@ class OctagonClient:
                     if page.get("status") != 1 or not continuation:
                         break
             except cloudkit.CloudKitError:
+                if zone in _REQUIRED_SYNC_ZONES:
+                    raise
                 continue
         return grouped
 
     def _recover_sponsor(self, escrow_host: str, email: str, pet: str, passcode: bytes,
                          chosen: dict | None = None, *, confirm_irreversible: bool):
-        """Recover the chosen escrow bottle (IRREVERSIBLE) and persist the recovered sponsor
-        identity's peerID + encryption key into `octagon['sponsor']`. Returns the
-        `RecoveredIdentity`. `chosen` is a `{id, otbottle}` dict picked by the caller (e.g. from
-        `list_recoverable_bottles`); when None, falls back to the first viable bottle. The sponsor
-        key is what lets a later sync fetch the user-controllable views' TLKs (Passwords/Manatee)
-        - a freshly-joined peer isn't entitled to them, but the sponsor is, so
-        `fetchRecoverableTLKShares(forPeer=sponsor)` returns them (see `fetch_recoverable_tlks`).
-        `confirm_irreversible` MUST be True (set only after the user's typed confirmation), and
-        each call spends one of the ~10 escrow attempts."""
         if chosen is None:
             bottles = self.fetch_viable_bottles()
             chosen = next((b for b in bottles if b.get("otbottle")), None)
@@ -269,23 +310,19 @@ class OctagonClient:
 
     def join_via_escrow(self, escrow_host: str, email: str, pet: str, passcode: bytes,
                         chosen: dict | None = None, *, confirm_irreversible: bool = False) -> str:
-        """Full escrow-recovery join: recover the chosen bottle -> vouch -> join.
-        `chosen` is the `{id, otbottle}` bottle the caller selected (from
-        `list_recoverable_bottles`); None falls back to the first viable bottle. Returns the
-        recovered sponsor peerID. `confirm_irreversible` is forwarded to the escrow SRP and MUST
-        be True (set only after the user's typed confirmation)."""
         identity = self._recover_sponsor(escrow_host, email, pet, passcode, chosen,
                                          confirm_irreversible=confirm_irreversible)
 
         oct_state = self.record["octagon"]
         voucher = identity.make_voucher(oct_state["peer_id"])
 
-        # Rebuild stableInfo + dynamicInfo from the live trust state (prevailing policy, current
-        # clock, and the sponsor's trusted peers + self), then join.
         changes = self.fetch_changes()
-        includeds, stable_clock, dyn_clock = trust_from_changes(changes, identity.peer_id)
-        if not includeds:                       # sponsor not in the page - trust at least it + self
-            includeds = [identity.peer_id]
+        includeds, stable_clock, dyn_clock = trust_from_changes(
+            changes, identity.peer_id,
+            sponsor_signing_spki=identity.signing_key.public_spki(),
+        )
+        if not includeds:
+            raise OctagonError("verified sponsor dynamic_info has no included peers")
         serial = getattr(self.device, "serial", "") or "0000000000"
         peer = build_join_peer(oct_state, load_peer_keys(oct_state), voucher,
                                includeds, stable_clock, dyn_clock, serial)
@@ -295,8 +332,6 @@ class OctagonClient:
         return identity.peer_id
 
     def _fetch_recoverable_for(self, for_peer_id, enc_private_key):
-        """fetchRecoverableTLKShares(forPeer=for_peer_id), unwrapped with `enc_private_key`
-        (which must be that peer's encryption key). Returns ({tlkUuid: key}, [synckey records])."""
         result = self.transport.invoke(
             "fetchRecoverableTLKShares", cf.encode_fetch_recoverable_tlkshares_request(for_peer_id))
         parsed = cf.parse_recoverable_tlkshares_response(result.serialized_result)
@@ -306,14 +341,6 @@ class OctagonClient:
         return tlks, view_synckeys
 
     def fetch_recoverable_tlks(self) -> tuple[dict, list]:
-        """Obtain every view's TLK via fetchRecoverableTLKShares, from BOTH our own peer and the
-        escrow-recovered sponsor.
-
-        A freshly-joined peer is only entitled to the always-on views (WiFi, Home, ...), so
-        `forPeer=us` never returns the user-controllable views (Passwords/Manatee). The sponsor
-        identity IS entitled to them, so we also ask `forPeer=sponsor` and unwrap those shares with
-        the sponsor's encryption key (persisted at join by `_recover_sponsor`). Both sets are
-        UNIONed."""
         oct_state = self.record["octagon"]
         keys = load_peer_keys(oct_state)
         tlks, view_synckeys = self._fetch_recoverable_for(
@@ -324,13 +351,11 @@ class OctagonClient:
             sp_key = ok.load_peer_key_x963(bytes.fromhex(sponsor["encryption_priv_x963"]))
             sp_tlks, sp_synckeys = self._fetch_recoverable_for(
                 sponsor["peer_id"], sp_key.private_key)
-            tlks = {**tlks, **sp_tlks}                 # sponsor adds the user-controllable views
+            tlks = {**tlks, **sp_tlks}
             view_synckeys = view_synckeys + sp_synckeys
         return tlks, view_synckeys
 
     def sync_and_decrypt(self) -> int:
-        """Fetch every view's TLK (via fetchRecoverableTLKShares), then fetch the keychain zones
-        and decrypt them into the vault. Returns credential count."""
         tlks, view_synckeys = self.fetch_recoverable_tlks()
         records = self.sync_keychain()
         records.setdefault("synckey", []).extend(view_synckeys)

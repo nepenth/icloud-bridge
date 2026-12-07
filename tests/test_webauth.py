@@ -101,7 +101,7 @@ class SigninTests(unittest.TestCase):
     """The multi-step signin() orchestration, with the network steps mocked out."""
 
     def _patched(self, sess, *, complete_status):
-        init_resp = {"iteration": 1000, "salt": base64.b64encode(b"some-salt").decode(),
+        init_resp = {"iteration": 20000, "salt": base64.b64encode(b"some-salt").decode(),
                     "protocol": "s2k", "b": base64.b64encode((7).to_bytes(256, "big")).decode(),
                     "c": "chal-1"}
         patches = [
@@ -140,7 +140,7 @@ class SigninTests(unittest.TestCase):
         def fake_federate(username):
             seen["username"] = username
 
-        init_resp = {"iteration": 1000, "salt": base64.b64encode(b"some-salt").decode(),
+        init_resp = {"iteration": 20000, "salt": base64.b64encode(b"some-salt").decode(),
                     "protocol": "s2k", "b": base64.b64encode((7).to_bytes(256, "big")).decode(),
                     "c": "chal-1"}
         with mock.patch.object(sess, "_auth_start"), \

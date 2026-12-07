@@ -8,6 +8,8 @@ WT_LEN = 2
 WT_I64 = 1
 WT_I32 = 5
 
+_MAX_VARINT_BYTES = 10
+
 
 class ProtoError(ValueError):
     pass
@@ -69,17 +71,19 @@ class Writer:
 def decode_fields(data: bytes) -> dict:
     """Parse raw wire data into {field_number: [values...]}, preserving repeats.
 
-    Values are: int for varint/i32/i64, bytes for length-delimited. Callers interpret bytes as
-    string/sub-message as needed. Unknown fields are kept (so round-trips don't silently drop).
+    Enforces 64-bit varint width cap and strict bounds checks on length-delimited and fixed fields.
     """
     pos, n = 0, len(data)
     out: dict[int, list] = {}
 
-    def read_varint(p):
-        shift, val = 0, 0
+    def read_varint(p: int) -> tuple[int, int]:
+        shift, val, count = 0, 0, 0
         while True:
             if p >= n:
                 raise ProtoError("truncated varint")
+            count += 1
+            if count > _MAX_VARINT_BYTES:
+                raise ProtoError("varint exceeds 64 bits")
             b = data[p]
             p += 1
             val |= (b & 0x7F) << shift
@@ -94,14 +98,18 @@ def decode_fields(data: bytes) -> dict:
             val, pos = read_varint(pos)
         elif wire == WT_LEN:
             ln, pos = read_varint(pos)
+            if ln > n - pos:
+                raise ProtoError("truncated length-delimited field")
             val = data[pos:pos + ln]
             pos += ln
-            if len(val) != ln:
-                raise ProtoError("truncated length-delimited field")
         elif wire == WT_I64:
+            if pos + 8 > n:
+                raise ProtoError("truncated fixed64 field")
             val = int.from_bytes(data[pos:pos + 8], "little")
             pos += 8
         elif wire == WT_I32:
+            if pos + 4 > n:
+                raise ProtoError("truncated fixed32 field")
             val = int.from_bytes(data[pos:pos + 4], "little")
             pos += 4
         else:
@@ -117,4 +125,9 @@ def first(fields: dict, field: int, default=None):
 
 def first_str(fields: dict, field: int, default=None):
     v = first(fields, field)
-    return v.decode("utf-8") if isinstance(v, (bytes, bytearray)) else default
+    if not isinstance(v, (bytes, bytearray)):
+        return default
+    try:
+        return bytes(v).decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ProtoError("invalid UTF-8 string field") from e

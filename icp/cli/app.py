@@ -1,19 +1,25 @@
 """Command-line interface.
 
-Interactive: the Apple ID password and 2FA code are read from the terminal and never
-stored. Only the resulting tokens are persisted, encrypted.
+Interactive: the Apple ID password and 2FA code are read from the terminal via getpass.
+Persistent tokens and local caches are encrypted with domain-separated libsodium SecretBox keys.
 
-Commands: login, show, sync, logout. `show` also folds in Hide My Email aliases.
+Commands: login, show, sync, status, config, diag, logout.
 """
+
+from __future__ import annotations
+
 import argparse
 import base64
+import hashlib
+import json
 import logging
+import os
+import shutil
+import subprocess
 import sys
 import time
 import uuid
 from datetime import datetime, timezone
-import shutil
-import subprocess
 
 from . import ui
 from .. import diag, paths
@@ -28,6 +34,7 @@ from ..totp import generate as totp_generate
 from ..transport.cloudkit import CloudKitError
 
 ICLOUD_AUTH_TOKEN = "com.apple.gs.icloud.auth"
+CLIPBOARD_CLEAR_SECONDS = 30
 
 
 def _utc(ms: int) -> datetime:
@@ -37,13 +44,13 @@ def _utc(ms: int) -> datetime:
 def _twofa_prompt(kind: str) -> str:
     where = "your trusted Apple devices" if kind == "trusted" else "SMS"
     ui.step(f"A 2FA code was sent to {where}.")
-    return ui.ask("6-digit code: ")
+    return ui.secret("6-digit code (hidden): ").strip()
 
 
 def _hme_twofa_prompt() -> str:
     ui.step("Hide My Email requires a separate Apple web-session verification.")
     ui.step("A 2FA code was sent to your trusted Apple devices for Hide My Email.")
-    return ui.ask("6-digit Hide My Email code: ")
+    return ui.secret("6-digit Hide My Email code (hidden): ").strip()
 
 
 def _mint_pet(device, anisette, username: str, password: str) -> str:
@@ -56,13 +63,13 @@ def _mint_pet(device, anisette, username: str, password: str) -> str:
 
 
 def _describe_bottle(b: dict) -> str:
-    """Device name + serial for an escrow bottle.
-    Prefers the descriptive marketing name over the bare class."""
+    """Sanitized device name + serial for an escrow bottle."""
     meta = b.get("meta") or {}
     cm = meta.get("ClientMetadata") or {}
     name = (cm.get("device_model") or cm.get("model") or cm.get("ProductType")
-            or cm.get("device_name") or cm.get("deviceName"))
-    return f"{name} ({meta.get('serial')})"
+            or cm.get("device_name") or cm.get("deviceName") or "Unknown device")
+    serial = meta.get("serial") or b.get("id", "unknown")[:12]
+    return f"{ui.sanitize(str(name))} ({ui.sanitize(str(serial))})"
 
 
 def _select_bottle(bottles: list[dict]) -> dict | None:
@@ -79,7 +86,7 @@ def _select_bottle(bottles: list[dict]) -> dict | None:
         raw = ui.ask(f"Select 1-{len(bottles)} (blank to abort): ")
         if not raw:
             return None
-        if raw.isdigit() and 1 <= int(raw) <= len(bottles):
+        if len(raw) <= 6 and raw.isdigit() and 1 <= int(raw) <= len(bottles):
             return bottles[int(raw) - 1]
         ui.err("invalid selection")
 
@@ -92,7 +99,7 @@ def _refresh_webservices(s: dict, device, anisette, log=None, debug=False) -> in
         diag.dump(log, "account-settings response", data)
     if status == 401 or data.get("ErrorID") == "UNAUTHORIZED":
         raise icloud.ICloudAuthExpired(
-            f"iCloud credentials expired ({data.get('description') or 'unauthorized'}) - "
+            f"iCloud credentials expired ({ui.sanitize(data.get('description') or 'unauthorized')}) - "
             "run `icp login` to re-authenticate")
     error_id = data.get("ErrorID")
     if error_id == "MOBILEME_TERMS_OF_SERVICE_UPDATE":
@@ -102,11 +109,13 @@ def _refresh_webservices(s: dict, device, anisette, log=None, debug=False) -> in
         )
     if error_id:
         raise icloud.ICloudError(
-            f"iCloud account settings failed: {error_id}: "
-            f"{data.get('description') or data.get('localizedError') or 'unknown error'}"
+            f"iCloud account settings failed: {ui.sanitize(error_id)}: "
+            f"{ui.sanitize(data.get('description') or data.get('localizedError') or 'unknown error')}"
         )
     if data.get("status") not in (0, None):
-        raise icloud.ICloudError(f"iCloud rejected the token: {data.get('status-message')}")
+        raise icloud.ICloudError(
+            f"iCloud rejected the token: {ui.sanitize(data.get('status-message') or 'unknown')}"
+        )
     ws = icloud.extract_webservices(data)
     if not ws:
         return None
@@ -120,8 +129,7 @@ def _refresh_webservices(s: dict, device, anisette, log=None, debug=False) -> in
 def _mint_tokens(record: dict, username: str, password: str, device, anisette,
                  *, twofa=_twofa_prompt, log=None, debug=False, interactive: bool = True) -> None:
     """SRP login with the password, then exchange the fresh 5-min PET for a new ~7-day
-    mmeAuthToken; update `record`'s token fields in place. Preserves any already-cached
-    cloudKitUserId (so a re-auth need not re-run ckAppInit). Raises on failure."""
+    mmeAuthToken; update `record`'s token fields in place."""
     gsa = GSAClient(device, anisette)
     spd = auth.authenticate(gsa, username, password, twofa, interactive=interactive)
     dsid, pet, pet_expiry = auth.extract_pet(spd)
@@ -176,10 +184,7 @@ def _ensure_fresh_tokens(s: dict, device, anisette, *, interactive: bool,
                          allow_password: bool = True) -> None:
     """Make the cloudKitToken fresh before a sync. Re-mint it from the mmeAuthToken; only if
     Apple rejects that token itself (HTTP 401) re-authenticate with the saved password - and
-    only when `allow_password` (never from background runs: a password sign-in can push a 2FA
-    prompt to the user's devices, and repeated ones risk an account lock). A throttled or
-    unavailable endpoint is NOT an auth problem and is raised as-is for the caller's backoff.
-    Raises icloud.ICloudError / AnisetteError / GSAError if it cannot recover."""
+    only when `allow_password` (never from background runs or diagnostics)."""
     try:
         _refresh_webservices(s, device, anisette)
         return
@@ -195,12 +200,7 @@ def _ensure_fresh_tokens(s: dict, device, anisette, *, interactive: bool,
 
 
 def cmd_login(args) -> int:
-    """Sign in to Apple, cache the persistent tokens, then join the keychain and sync.
-
-    A single onboarding flow: the password entered here is reused for the join's escrow
-    re-authentication, so it is never prompted twice. The irreversible escrow recovery is
-    still gated by an explicit y/N prompt - answer No to stop after sign-in with tokens saved.
-    """
+    """Sign in to Apple, cache the persistent tokens, then join the keychain and sync."""
     debug_path = diag.start() if args.debug else None
     log = logging.getLogger("icp.login")
 
@@ -213,23 +213,26 @@ def cmd_login(args) -> int:
         ui.err(str(e))
         return 2
 
-    # Preserve the Octagon peer identity (and cached cloudKitUserId) across re-logins: keychain
-    # trust membership is permanent and tied to that keypair, not to the short-lived auth tokens.
     prior = session.load() or {}
-
     saved_user = prior.get("username")
     username = args.username or ui.ask(
-        f"Apple ID [{saved_user}]: " if saved_user else "Apple ID: ") or saved_user
+        f"Apple ID [{ui.sanitize(saved_user)}]: " if saved_user else "Apple ID: ") or saved_user
     if not username:
         ui.err("no Apple ID given")
         return 2
     password = ui.secret("Password: ")
 
     record: dict = {}
-    if prior.get("octagon", {}).get("peer_id"):
-        record["octagon"] = prior["octagon"]
-    if prior.get("mme", {}).get("cloudKitUserId"):
-        record.setdefault("mme", {})["cloudKitUserId"] = prior["mme"]["cloudKitUserId"]
+    # ONLY preserve the Octagon identity and cloudKitUserId when re-logging into the SAME Apple ID.
+    same_account = bool(saved_user and saved_user.strip().lower() == username.strip().lower())
+    if same_account:
+        if prior.get("octagon", {}).get("peer_id"):
+            record["octagon"] = prior["octagon"]
+        if prior.get("mme", {}).get("cloudKitUserId"):
+            record.setdefault("mme", {})["cloudKitUserId"] = prior["mme"]["cloudKitUserId"]
+    elif saved_user:
+        ui.step("Apple ID changed; starting a fresh Octagon identity and session.")
+
     if not args.no_save_password:
         record["password"] = password   # in the keyring-encrypted session; enables silent refresh
 
@@ -262,7 +265,7 @@ def cmd_login(args) -> int:
             ui.out(f"Debug transcript (redacted): {debug_path}")
         return 1
 
-    ui.out(f"Signed in as {username}.")
+    ui.out(f"Signed in as {ui.sanitize(username)}.")
 
     rc = _join_and_sync(record, device, anisette, username, password)
     if rc == 0:
@@ -283,7 +286,8 @@ def _status_fields() -> list[tuple[str, object]]:
     s = session.load()
     if not s:
         return [("Status", "not signed in - run: icp login")]
-    rows = [("Apple ID", s.get("username")), ("DSID", s.get("dsid")),
+    rows = [("Apple ID", ui.sanitize(str(s.get("username") or ""))),
+            ("DSID", ui.sanitize(str(s.get("dsid") or ""))),
             ("Signed in", _utc(s.get("logged_in_at", 0) * 1000).isoformat())]
     now = datetime.now(timezone.utc)
     app_tokens = s.get("app_tokens") or {}
@@ -295,12 +299,12 @@ def _status_fields() -> list[tuple[str, object]]:
     rows.append(("App tokens", len(app_tokens)))
     mme = s.get("mme") or {}
     rows.append(("mmeAuthToken",
-                 f"present (dsid {mme.get('dsid')}) - persistent" if mme.get("mmeAuthToken")
-                 else "none - run login"))
+                 f"present (dsid {ui.sanitize(str(mme.get('dsid')))}) - persistent"
+                 if mme.get("mmeAuthToken") else "none - run login"))
     ws = s.get("webservices") or {}
     rows.append(("Service URLs", f"{len(ws)} cached" if ws else "none - run login"))
-    octagon = s.get("octagon") or {}
-    rows.append(("Octagon peer", octagon.get("peer_id") or "not yet joined"))
+    oct_state = s.get("octagon") or {}
+    rows.append(("Octagon peer", ui.sanitize(str(oct_state.get("peer_id") or "not yet joined"))))
     rows.append(("Device ID", Device.load_or_create().device_id))
     return rows
 
@@ -354,16 +358,14 @@ def _fetch_aliases_best_effort(interactive: bool) -> list:
         return aliases
     except (webauth.WebAuthError, HmeError) as e:
         ui.warn(f"Hide My Email unavailable: {e}")
-        return load_aliases()
+        try:
+            return load_aliases()
+        except SessionError:
+            return []
 
 
 def cmd_show(args) -> int:
-    """Browse/search stored credentials, Hide My Email aliases, and account status.
-
-    With a TTY and no arguments, opens a full-screen browser over the vault (offline); a query,
-    --plain, --show-passwords, or non-terminal stdout falls back to plain text (which also folds
-    in aliases). Status to stderr, rows to stdout so the list stays pipe/grep-friendly.
-    """
+    """Browse/search stored credentials, Hide My Email aliases, and account status."""
     from ..vault.store import load_vault
 
     try:
@@ -395,7 +397,7 @@ def _show_plain(store, args) -> int:
         aliases = [a for a in aliases if _alias_match(a, query)]
 
     if query and not creds and not aliases:
-        ui.err(f"no credentials or aliases match {args.query!r}")
+        ui.err(f"no credentials or aliases match {ui.sanitize(args.query)!r}")
         return 1
     if not creds and not aliases:
         ui.step("vault is empty - run: icp login")
@@ -403,21 +405,25 @@ def _show_plain(store, args) -> int:
 
     if creds:
         creds.sort(key=lambda c: (c.title.lower(), c.username.lower()))
-        dom_w = min(max(len(c.domain) for c in creds), 40)
-        user_w = min(max(len(c.username) for c in creds), 40)
+        dom_w = min(max(len(ui.sanitize(c.domain)) for c in creds), 40)
+        user_w = min(max(len(ui.sanitize(c.username)) for c in creds), 40)
         for c in creds:
-            pw = c.password if args.show_passwords else "******"
-            ui.out(f"{c.domain:<{dom_w}}  {c.username:<{user_w}}  {pw}{_totp_suffix(c)}")
+            dom = ui.sanitize(c.domain)
+            usr = ui.sanitize(c.username)
+            pw = ui.sanitize(c.password) if args.show_passwords else "******"
+            # Only emit live TOTP codes in plain output when secrets are explicitly requested.
+            totp_col = _totp_suffix(c) if args.show_passwords else ("  [2FA]" if c.totp else "")
+            ui.out(f"{dom:<{dom_w}}  {usr:<{user_w}}  {pw}{totp_col}")
         ui.step(f"{len(creds)} credential(s).")
 
     if aliases:
         aliases.sort(key=lambda a: a.label.lower())
-        label_w = min(max(len(a.label) for a in aliases), 32)
+        label_w = min(max(len(ui.sanitize(a.label)) for a in aliases), 32)
         ui.step("")
         ui.step("Hide My Email:")
         for a in aliases:
             state = "" if a.is_active else "  (inactive)"
-            ui.out(f"{a.label:<{label_w}}  {a.address}{state}")
+            ui.out(f"{ui.sanitize(a.label):<{label_w}}  {ui.sanitize(a.address)}{state}")
         ui.step(f"{len(aliases)} alias(es).")
     return 0
 
@@ -431,51 +437,119 @@ def _totp_suffix(c) -> str:
 
 
 def _printable(s: str) -> str:
-    """Replace non-printable bytes with a dot so untrusted values (passwords are arbitrary binary;
-    some keychain items are cert/key blobs full of \\n, \\r, ESC) can't inject terminal escape
-    sequences. Normal printable Unicode is preserved."""
-    return "".join(ch if ch.isprintable() else "." for ch in s)
+    """Strip control/bidi chars so untrusted values cannot inject terminal escape sequences."""
+    return ui.sanitize(s)
 
 
-_CLIPBOARDS = (
-    ["wl-copy"],
-    ["xclip", "-selection", "clipboard"],
-)
+def _find_clipboard_binary(name: str) -> str | None:
+    """Prefer fixed root-owned system binary paths over untrusted PATH entries."""
+    for fixed in (f"/usr/bin/{name}", f"/usr/local/bin/{name}"):
+        if os.path.isfile(fixed) and os.access(fixed, os.X_OK):
+            try:
+                if os.stat(fixed).st_uid == 0:
+                    return fixed
+            except OSError:
+                pass
+    return shutil.which(name)
 
 
-def _copy_to_clipboard(text: str) -> bool:
-    """Copy `text` to the clipboard with the first available tool; False if none works."""
-    for cmd in _CLIPBOARDS:
-        if not shutil.which(cmd[0]): continue
+def _schedule_clipboard_clear(clear_cmd: list[str], read_cmd: list[str],
+                              digest_hex: str, delay: int = CLIPBOARD_CLEAR_SECONDS) -> None:
+    """Best-effort clear clipboard after `delay`s if the copied secret is still on it.
+    Passes the expected SHA-256 digest over stdin (never argv) so other local users cannot see it
+    in process listings."""
+    script = (
+        "import hashlib, json, subprocess, sys, time; "
+        "cfg = json.loads(sys.stdin.read()); "
+        "time.sleep(cfg['delay']); "
+        "p = subprocess.run(cfg['read'], capture_output=True, timeout=3); "
+        "h = hashlib.sha256(p.stdout).hexdigest() if p.returncode == 0 else ''; "
+        "h == cfg['digest'] and subprocess.run(cfg['clear'], input=b'', timeout=3)"
+    )
+    payload = json.dumps({
+        "delay": delay,
+        "read": read_cmd,
+        "clear": clear_cmd,
+        "digest": digest_hex,
+    }).encode("utf-8")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", script],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        if proc.stdin is not None:
+            proc.stdin.write(payload)
+            proc.stdin.close()
+    except OSError:
+        pass
+
+
+def _copy_to_clipboard(text: str, *, sensitive: bool = False) -> bool:
+    """Copy `text` to the clipboard safely.
+
+    For sensitive values on Wayland (Omarchy), passes `--sensitive --paste-once` to `/usr/bin/wl-copy`
+    so clipboard managers exclude the secret and it auto-expires after one paste (plus a 30s clear
+    timer if never pasted). X11 `xclip` also receives a 30s auto-clear timer.
+    """
+    payload = text.encode("utf-8")
+    digest_hex = hashlib.sha256(payload).hexdigest()
+    wl_copy = _find_clipboard_binary("wl-copy")
+    if wl_copy:
+        variants = (
+            ([wl_copy, "--sensitive", "--paste-once"], [wl_copy, "--sensitive"], [wl_copy])
+            if sensitive else ([wl_copy],)
+        )
+        for cmd in variants:
+            try:
+                subprocess.run(cmd, input=payload, check=True, timeout=5,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if sensitive:
+                    wl_paste = _find_clipboard_binary("wl-paste")
+                    if wl_paste:
+                        _schedule_clipboard_clear(
+                            [wl_copy, "--clear"], [wl_paste, "--no-newline"], digest_hex
+                        )
+                return True
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+    xclip = _find_clipboard_binary("xclip")
+    if xclip:
         try:
-            subprocess.run(cmd, input=text.encode(), check=True, timeout=5,
+            subprocess.run([xclip, "-selection", "clipboard"], input=payload, check=True, timeout=5,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if sensitive:
+                _schedule_clipboard_clear(
+                    [xclip, "-selection", "clipboard"],
+                    [xclip, "-selection", "clipboard", "-o"],
+                    digest_hex,
+                )
             return True
         except (OSError, subprocess.SubprocessError):
-            continue
+            pass
     return False
 
 
 def _run_tui(store) -> int:
-    """A very basic full-screen browser: status header, live-filter search box, and reveal a
-    selected password with Enter. Type to filter, up/down to move, Esc to clear the query (or quit
-    when it is empty)."""
+    """Full-screen password browser: live search, reveal password/TOTP on demand, sensitive copy."""
     import curses
 
     creds = sorted(store.all(), key=lambda c: (c.title.lower(), c.username.lower()))
-    dom_w = min(max((len(c.domain) for c in creds), default=6), 32)
-    user_w = min(max((len(c.username) for c in creds), default=4), 32)
+    dom_w = min(max((len(_printable(c.domain)) for c in creds), default=6), 32)
+    user_w = min(max((len(_printable(c.username)) for c in creds), default=4), 32)
     summary = _printable(f"{_status_summary()}  |  {len(creds)} credential(s)")
-    footer = "type to search | up/down move | Enter reveal | Ctrl+P copy password | Ctrl+U copy user | Esc clear/quit"
+    footer = (
+        "type search | Enter reveal | Ctrl+P copy pw | Ctrl+U copy user | "
+        "Ctrl+T copy 2FA | Esc clear/quit"
+    )
 
     def draw(stdscr):
         curses.curs_set(0)
         stdscr.keypad(True)
-        stdscr.timeout(1000)  # redraw every second so the code countdowns tick
+        stdscr.timeout(1000)
 
         def put(y, x, s, attr=curses.A_NORMAL):
-            # addnstr raises curses.error on the bottom-right cell and other edges; a draw glitch
-            # must never tear the whole TUI down (that drops everything back to the console).
             try:
                 stdscr.addnstr(y, x, s, max(0, w - 1 - x), attr)
             except curses.error:
@@ -499,25 +573,41 @@ def _run_tui(store) -> int:
                 put(3, 0, "(no matching credentials)", curses.A_DIM)
             for idx, c in enumerate(shown[offset:offset + view_h]):
                 i = offset + idx
-                pw = c.password if id(c) in revealed else "******"
+                is_rev = id(c) in revealed
+                pw = c.password if is_rev else "******"
+                totp_col = _totp_suffix(c) if is_rev else ("  [2FA]" if c.totp else "")
                 line = _printable(
-                    f"{c.domain:<{dom_w}}  {c.username:<{user_w}}  {pw}{_totp_suffix(c)}")
+                    f"{_printable(c.domain):<{dom_w}}  {_printable(c.username):<{user_w}}  {pw}{totp_col}"
+                )
                 put(3 + idx, 0, line, curses.A_REVERSE if i == sel else curses.A_NORMAL)
             put(h - 1, 0, msg or footer, curses.A_BOLD if msg else curses.A_DIM)
             stdscr.refresh()
 
             ch = stdscr.getch()
-            if ch == -1:  # timeout: just redraw
+            if ch == -1:
                 continue
             msg = ""
-            if ch in (16, 21):  # Ctrl+P / Ctrl+U 
+            if ch in (16, 21, 20):  # Ctrl+P (pw) / Ctrl+U (user) / Ctrl+T (2FA)
                 if shown:
                     c = shown[sel]
-                    what, value = ("password", c.password) if ch == 16 else ("username", c.username)
-                    msg = (f"{what} copied" if _copy_to_clipboard(value)
-                           else "copy failed (install wl-clipboard or xclip)")
+                    if ch == 16:
+                        ok_copy = _copy_to_clipboard(c.password, sensitive=True)
+                        msg = (f"password copied (sensitive, clears after paste/{CLIPBOARD_CLEAR_SECONDS}s)"
+                               if ok_copy else "copy failed (install wl-clipboard or xclip)")
+                    elif ch == 21:
+                        ok_copy = _copy_to_clipboard(c.username, sensitive=False)
+                        msg = ("username copied"
+                               if ok_copy else "copy failed (install wl-clipboard or xclip)")
+                    elif ch == 20:
+                        code = totp_generate(c.totp)
+                        if not code:
+                            msg = "no 2FA code for this login"
+                        else:
+                            ok_copy = _copy_to_clipboard(code["code"], sensitive=True)
+                            msg = ("2FA code copied (sensitive)"
+                                   if ok_copy else "copy failed (install wl-clipboard or xclip)")
                 continue
-            if ch == 27:  # Esc: clear the query, or quit when it is already empty
+            if ch == 27:
                 if query:
                     query, sel, offset = "", 0, 0
                 else:
@@ -542,16 +632,7 @@ def _run_tui(store) -> int:
 
 
 def _join_and_sync(s: dict, device, anisette, username: str, password: str) -> int:
-    """Join the iCloud Keychain Octagon trust via escrow recovery, then sync.
-
-    Escrow recovery is IRREVERSIBLE - escrowproxy destroys the record after 10 wrong
-    passcodes. Gated: safe discovery first; an attempt is only spent after a y/N proceed
-    prompt that defaults to No. The given password (entered during sign-in) is reused for
-    the escrow re-authentication, so it is never prompted twice.
-    """
-    # Already a trusted keychain peer (e.g. a token-refresh re-login)? Octagon membership is
-    # permanent, so skip the irreversible escrow join and just sync. Gate on is_joined, not a bare
-    # peer_id: aborting bottle selection persists peer_id without ever joining.
+    """Join the iCloud Keychain Octagon trust via escrow recovery, then sync."""
     if octagon.is_joined(s):
         ui.step("Already joined; syncing...")
         try:
@@ -570,15 +651,13 @@ def _join_and_sync(s: dict, device, anisette, username: str, password: str) -> i
         ui.err("no escrow URL cached - cannot join the keychain")
         return 1
 
-    octagon.ensure_peer_identity(s, device)  # generate the peer identity once
+    octagon.ensure_peer_identity(s, device)
     session.save(s)
 
     try:
         client = octagon.OctagonClient(s, device, anisette)
-        session.save(s)  # persist the cloudKitUserId resolved by ckAppInit
+        session.save(s)
         ui.step("Discovering escrow bottles...")
-        # A PET here only lists device metadata via GETRECORDS (non-destructive, spends no
-        # attempt) so the user can see WHICH device each bottle belongs to before choosing.
         list_pet = _mint_pet(device, anisette, username, password)
         bottles = client.list_recoverable_bottles(escrow_host, username, list_pet, warn=ui.warn)
     except (OctagonError, CloudKitError, GSAError, AnisetteError) as e:
@@ -603,8 +682,6 @@ def _join_and_sync(s: dict, device, anisette, username: str, password: str) -> i
                "run `icp login` again to retry the keychain join.")
         return 0
 
-    # Mint a fresh PET right before the irreversible recovery so it can't expire during the
-    # selection/confirmation delay above.
     try:
         pet = _mint_pet(device, anisette, username, password)
     except (GSAError, AnisetteError) as e:
@@ -618,10 +695,10 @@ def _join_and_sync(s: dict, device, anisette, username: str, password: str) -> i
     try:
         client.join_via_escrow(escrow_host, username, pet, passcode, chosen,
                                confirm_irreversible=True)
-    except Exception as e:  # noqa: BLE001 - surface any failure, never crash mid-join
+    except Exception as e:  # noqa: BLE001
         ui.err(f"join failed: {e}")
         return 1
-    session.save(s)  # persist the peer identity + the recovered sponsor key for later syncs
+    session.save(s)
 
     try:
         n = client.sync_and_decrypt()
@@ -633,21 +710,27 @@ def _join_and_sync(s: dict, device, anisette, username: str, password: str) -> i
     return 0
 
 
-def cmd_sync(args) -> int:
-    """Fetch the keychain zones and decrypt them into the vault (requires a prior join).
+def _open_sync_lock():
+    """Open sync.lock with O_NOFOLLOW so a symlink cannot truncate another file."""
+    lock_path = paths.sync_lock_file()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(lock_path, flags, 0o600)
+    return os.fdopen(fd, "w")
 
-    Guarded by a non-blocking file lock so the periodic background trigger and a manual run
-    can never overlap (a second sync exits immediately rather than racing on the vault)."""
+
+def cmd_sync(args) -> int:
+    """Fetch the keychain zones and decrypt them into the vault (requires a prior join)."""
     import fcntl
 
     from .. import ratelimit
     from ..auth.grandslam import TwoFactorUnavailable
 
     background = getattr(args, "background", False)
-    lock = open(paths.sync_lock_file(), "w")
+    lock = _open_sync_lock()
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        lock.close()
         ui.err("busy - another sync is already running")
         return EXIT_SKIPPED
 
@@ -667,21 +750,17 @@ def cmd_sync(args) -> int:
             ui.err("not joined to the keychain - run: icp login")
             return 1
         device = Device.load_or_create()
-        # The cached cloudKitToken is short-lived; re-mint it from the mmeAuthToken before every
-        # sync. If the mmeAuthToken has also expired, _ensure_fresh_tokens silently re-authenticates
-        # with the saved password (no manual login), unless 2FA is required or no password is saved.
         interactive = sys.stdin.isatty() and not background
         try:
             anisette = Anisette(args.anisette)
             _ensure_fresh_tokens(s, device, anisette, interactive=interactive,
                                  allow_password=not background)
-            session.save(s)  # persist any freshly re-minted tokens
+            session.save(s)
         except (icloud.ICloudAuthExpired, TwoFactorUnavailable) as e:
             ratelimit.record_failure(state, "iCloud login needed - run `icp login`", auth=True)
             ui.err(f"iCloud login needed: {e}")
             return 1
         except (icloud.ICloudError, AnisetteError, GSAError) as e:
-            # GSAError here = a password sign-in failed: stop background syncs from retrying it
             ratelimit.record_failure(state, f"token refresh failed: {e}",
                                      auth=isinstance(e, GSAError),
                                      retry_after=getattr(e, "retry_after", None))
@@ -689,9 +768,9 @@ def cmd_sync(args) -> int:
             return 1
         try:
             client = octagon.OctagonClient(s, device, anisette)
-            session.save(s)  # persist the refreshed cloudKitToken + cloudKitUserId from ckAppInit
+            session.save(s)
             n = client.sync_and_decrypt()
-            session.save(s)  # persist the shared-groups container user id
+            session.save(s)
         except (OctagonError, CloudKitError) as e:
             ratelimit.record_failure(state, f"sync failed: {e}",
                                      retry_after=getattr(e, "retry_after", None))
@@ -699,9 +778,6 @@ def cmd_sync(args) -> int:
             return 1
         ratelimit.record_success(state)
         ui.out(f"Synced {n} credential(s) into the vault.")
-        # Best-effort, never interactive, at most once a day: the Hide My Email web session
-        # signs in with the password once its trust expires - not something to repeat every
-        # few minutes. Its 2FA is handled at login (cmd_login).
         if ratelimit.hme_due(state):
             ratelimit.mark_hme(state)
             n_aliases = len(_fetch_aliases_best_effort(interactive=False))
@@ -719,15 +795,20 @@ EXIT_SKIPPED = 75
 
 def cmd_status(args) -> int:
     """Sync pacing state for status displays (no network, no secrets)."""
-    import json
-    import time as _time
     from .. import ratelimit
 
     st = ratelimit.load()
-    now = _time.time()
+    now = time.time()
     vault = paths.vault_file()
+    signed_in = False
+    try:
+        sess = session.load()
+        signed_in = bool(sess and (sess.get("mme") or {}).get("mmeAuthToken"))
+    except Exception:
+        signed_in = False
+
     out = {
-        "signed_in": paths.session_file().exists(),
+        "signed_in": signed_in,
         "last_success": st.get("last_success"),
         "last_attempt": st.get("last_attempt"),
         "next_allowed": (max(st.get("next_allowed", 0),
@@ -735,7 +816,7 @@ def cmd_status(args) -> int:
                          if st.get("last_attempt") else None),
         "failures": st.get("failures", 0),
         "needs_login": bool(st.get("needs_login")),
-        "last_error": st.get("last_error", ""),
+        "last_error": ui.sanitize(st.get("last_error", "")),
         "vault_mtime": vault.stat().st_mtime if vault.exists() else None,
         "now": now,
     }
@@ -747,8 +828,30 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_config(args) -> int:
+    """View or update persistent user settings in ~/.config/icp/config.json."""
+    cfg = paths.load_config()
+    changed = False
+    if getattr(args, "anisette_url", None) is not None:
+        url = args.anisette_url.strip()
+        if url:
+            # Validate URL format & HTTPS/loopback requirement immediately.
+            Anisette(url)
+            cfg["anisette_url"] = url
+        else:
+            cfg.pop("anisette_url", None)
+        changed = True
+    if getattr(args, "require_keyring", None) is not None:
+        cfg["require_keyring"] = args.require_keyring == "on"
+        changed = True
+    if changed:
+        paths.save_config(cfg)
+    ui.out(json.dumps(cfg, indent=2))
+    return 0
+
+
 def cmd_diag(args) -> int:
-    """Run read-only diagnostics."""
+    """Run read-only diagnostics (never submits the saved Apple ID password)."""
     what = getattr(args, "what", "zones")
     s = session.load()
     if not s:
@@ -757,7 +860,7 @@ def cmd_diag(args) -> int:
     device = Device.load_or_create()
     try:
         anisette = Anisette(args.anisette)
-        _ensure_fresh_tokens(s, device, anisette, interactive=sys.stdin.isatty())
+        _ensure_fresh_tokens(s, device, anisette, interactive=False, allow_password=False)
         session.save(s)
         if what == "sharing":
             diag.sharing_report(s, device, anisette, ui.out)
@@ -776,7 +879,7 @@ def cmd_diag(args) -> int:
         session.save(s)
         if what == "groups":
             diag.groups_report(client, ui.out)
-            session.save(s)  # Persist kcsharingUserId.
+            session.save(s)
         else:
             diag.zone_report(client, ui.out)
     except (icloud.ICloudError, AnisetteError, GSAError, OctagonError, CloudKitError) as e:
@@ -787,8 +890,7 @@ def cmd_diag(args) -> int:
 
 def _ensure_web_session(s: dict, *, interactive: bool):
     """Reach a valid idmsa web session (auth/webauth.py). Reuses a saved trust token when
-    possible; otherwise signs in with the saved password and prompts for 2FA once. Returns
-    (WebAuthSession, account_data)."""
+    possible; otherwise signs in with the saved password and prompts for 2FA once."""
     from ..auth import webauth
 
     wa = s.setdefault("webauth", {})
@@ -802,7 +904,7 @@ def _ensure_web_session(s: dict, *, interactive: bool):
         try:
             account_data = sess.account_login()
             if webauth.hsa_challenge_required(account_data):
-                account_data = None  # saved session is stale/untrusted -> fall through to signin
+                account_data = None
         except webauth.WebAuthError:
             account_data = None
 
@@ -818,7 +920,7 @@ def _ensure_web_session(s: dict, *, interactive: bool):
                 raise webauth.WebAuthError(
                     "Apple asked for a 2FA code for the web session - run `icp show` "
                     "from a terminal once to establish trust")
-            sess.request_push_notification()  # the 409 no longer auto-sends this on its own
+            sess.request_push_notification()
             sess.submit_2fa(_hme_twofa_prompt())
         account_data = sess.account_login()
         if webauth.hsa_challenge_required(account_data):
@@ -829,21 +931,29 @@ def _ensure_web_session(s: dict, *, interactive: bool):
 
 
 def cmd_logout(args) -> int:
-    for cache in (paths.vault_file(), paths.aliases_file()):
-        backup = cache.with_suffix(".old.enc")
-        try:
-            cache.replace(backup)
-        except FileNotFoundError:
-            continue
-        ui.out(f"Moved {cache.name} to {backup.name}.")
+    """Shred and remove local session, encrypted caches, and (unless --keep-key) master key."""
+    targets = (
+        paths.vault_file(),
+        paths.vault_file().with_suffix(".old.enc"),
+        paths.aliases_file(),
+        paths.aliases_file().with_suffix(".old.enc"),
+    )
+    for cache in targets:
+        if paths.shred_and_unlink(cache):
+            ui.out(f"Shredded and removed {cache.name}.")
 
     session.clear()
+    if not getattr(args, "keep_key", False):
+        wiped, detail = session.wipe_master_key()
+        if wiped:
+            ui.out(f"Master key wiped ({detail}).")
+        else:
+            ui.warn(detail)
+
     ui.out("Session cleared. Device identity kept (use --wipe-device to remove it).")
     if args.wipe_device:
-        f = paths.device_file()
-        if f.exists():
-            f.unlink()
-        ui.out("Device identity wiped.")
+        if paths.shred_and_unlink(paths.device_file()):
+            ui.out("Device identity wiped.")
     return 0
 
 
@@ -853,7 +963,7 @@ def main(argv=None) -> int:
         prog="icp",
         description="iCloud Passwords for Linux - read-only iCloud Keychain autofill")
     p.add_argument("--anisette",
-                   help="anisette server URL (required unless $ICP_ANISETTE_URL is set)")
+                   help="anisette server URL (falls back to $ICP_ANISETTE_URL or config.json)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     lp = sub.add_parser(
@@ -871,7 +981,7 @@ def main(argv=None) -> int:
                     help="filter by substring of domain/title/username, or alias/label/note "
                          "(plain output)")
     sp.add_argument("-s", "--show-passwords", action="store_true",
-                    help="reveal passwords in plain output")
+                    help="reveal passwords and live 2FA codes in plain output")
     sp.add_argument("--plain", action="store_true",
                     help="print plain text instead of the interactive TUI")
     sp.set_defaults(func=cmd_show)
@@ -888,6 +998,12 @@ def main(argv=None) -> int:
     stp.add_argument("--json", action="store_true", help="machine-readable output")
     stp.set_defaults(func=cmd_status)
 
+    cp = sub.add_parser("config", help="view or set persistent settings in ~/.config/icp/config.json")
+    cp.add_argument("--anisette-url", help="persist anisette server URL (empty string clears)")
+    cp.add_argument("--require-keyring", choices=["on", "off"],
+                    help="refuse plaintext master.key fallback when desktop keyring is unavailable")
+    cp.set_defaults(func=cmd_config)
+
     dp = sub.add_parser(
         "diag", help="read-only diagnostics (may print group names and opaque CloudKit IDs)")
     dp.add_argument("what", choices=["zones", "sharing", "container", "groups"],
@@ -899,8 +1015,10 @@ def main(argv=None) -> int:
     dp.add_argument("--bundle", help="bundle id to use for `diag container`")
     dp.set_defaults(func=cmd_diag)
 
-    op = sub.add_parser("logout", help="clear the stored session and archive encrypted caches")
+    op = sub.add_parser("logout", help="shred local session, encrypted caches, and master key")
     op.add_argument("--wipe-device", action="store_true", help="also remove the device identity")
+    op.add_argument("--keep-key", action="store_true",
+                    help="keep the master key instead of wiping it")
     op.set_defaults(func=cmd_logout)
 
     args = p.parse_args(argv)

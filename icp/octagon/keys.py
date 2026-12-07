@@ -1,5 +1,5 @@
-"""Octagon peer key material - two P-384 key pairs (signing + encryption) and the peerID
-derived from a signed permanentInfo. Pure offline crypto, no network calls.
+"""Octagon peer key material - two P-384 key pairs (signing + encryption), signed peer blobs,
+and ECDSA-P384-SHA384 verification helpers. Pure offline crypto, no network calls.
 
 See RESEARCH.md "octagon/keys.py" for the byte-exact format pins (X9.63/SPKI encodings,
 TPPBPeerPermanentInfo fields, ECDSA domain separation, peerID hash).
@@ -10,8 +10,10 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import hmac
 import time
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -23,6 +25,7 @@ _TPHASH = {
 _CURVE = ec.SECP384R1()
 _COORD = 48
 _POINT_LEN = 1 + 2 * _COORD          # 0x04 || X || Y      = 97
+_X963_PRIV_LEN = _POINT_LEN + _COORD  # 0x04 || X || Y || D = 145
 
 
 @dataclasses.dataclass
@@ -60,9 +63,16 @@ def generate_peer_key() -> PeerKey:
 
 
 def load_peer_key_x963(blob: bytes) -> PeerKey:
-    """Inverse of `PeerKey.private_x963` - reconstruct a key from stored OTPrivateKey bytes."""
-    d = int.from_bytes(blob[_POINT_LEN:], "big")
-    return PeerKey(ec.derive_private_key(d, _CURVE))
+    """Inverse of `PeerKey.private_x963` - reconstruct a key from stored OTPrivateKey bytes,
+    verifying exact length and scalar/point consistency."""
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) != _X963_PRIV_LEN:
+        raise ValueError(f"invalid X9.63 P-384 private key length: {len(blob) if isinstance(blob, (bytes, bytearray)) else 'non-bytes'}")
+    raw = bytes(blob)
+    d = int.from_bytes(raw[_POINT_LEN:], "big")
+    key = PeerKey(ec.derive_private_key(d, _CURVE))
+    if not hmac.compare_digest(key.public_x963(), raw[:_POINT_LEN]):
+        raise ValueError("X9.63 public point does not match private scalar")
+    return key
 
 
 @dataclasses.dataclass
@@ -133,14 +143,41 @@ def _pb_len(field: int, data: bytes) -> bytes:
 
 
 def _pb_read_varint(data: bytes, pos: int) -> tuple[int, int]:
-    shift, val = 0, 0
+    n = len(data)
+    shift, val, count = 0, 0, 0
     while True:
+        if pos >= n:
+            raise ValueError("truncated protobuf varint")
+        count += 1
+        if count > 10:
+            raise ValueError("protobuf varint exceeds 64 bits")
         b = data[pos]
         pos += 1
         val |= (b & 0x7F) << shift
         if not (b & 0x80):
             return val, pos
         shift += 7
+
+
+def _pb_skip(data: bytes, pos: int, wire: int) -> int:
+    n = len(data)
+    if wire == _WT_VARINT:
+        _, pos = _pb_read_varint(data, pos)
+        return pos
+    if wire == _WT_LEN:
+        ln, pos = _pb_read_varint(data, pos)
+        if ln > n - pos:
+            raise ValueError("truncated length-delimited field")
+        return pos + ln
+    if wire == 1:
+        if pos + 8 > n:
+            raise ValueError("truncated fixed64 field")
+        return pos + 8
+    if wire == 5:
+        if pos + 4 > n:
+            raise ValueError("truncated fixed32 field")
+        return pos + 4
+    raise ValueError(f"unsupported protobuf wire type {wire}")
 
 
 def munge_model_id(model_id: str) -> str:
@@ -161,9 +198,75 @@ def serialize_permanent_info_data(signing_spki: bytes, encryption_spki: bytes,
     ])
 
 
+def parse_permanent_info_data(data: bytes) -> dict:
+    pos, out, n = 0, {}, len(data)
+    while pos < n:
+        tag, pos = _pb_read_varint(data, pos)
+        field, wire = tag >> 3, tag & 7
+        if wire == _WT_VARINT:
+            val, pos = _pb_read_varint(data, pos)
+            if field == _F_EPOCH:
+                out["epoch"] = val
+            elif field == _F_CREATION:
+                out["creation_time"] = val
+        elif wire == _WT_LEN:
+            ln, pos = _pb_read_varint(data, pos)
+            if ln > n - pos:
+                raise ValueError("truncated permanent info field")
+            chunk = data[pos:pos + ln]
+            pos += ln
+            if field == _F_SIGNING:
+                out["signing_spki"] = chunk
+            elif field == _F_ENCRYPTION:
+                out["encryption_spki"] = chunk
+            elif field == _F_MACHINE:
+                out["machine_id"] = chunk.decode("utf-8")
+            elif field == _F_MODEL:
+                out["model_id"] = chunk.decode("utf-8")
+        else:
+            pos = _pb_skip(data, pos, wire)
+    return out
+
+
 def _prefixed_data(data: bytes, sig_type: str) -> bytes:
     """`prefixedData()` - UTF8(sigTypeName) ++ data (domain separation for typesafe sigs)."""
     return sig_type.encode("utf-8") + data
+
+
+def verify_signed_blob(signing_spki: bytes, sig_type: str, data: bytes, sig: bytes) -> bool:
+    """Verify an ECDSA-P384-SHA384 typesafe signature over `sig_type || data`."""
+    if not signing_spki or not data or not sig:
+        return False
+    try:
+        pub = serialization.load_der_public_key(signing_spki)
+        if not isinstance(pub, ec.EllipticCurvePublicKey) or pub.curve.name != "secp384r1":
+            return False
+        pub.verify(sig, _prefixed_data(data, sig_type), ec.ECDSA(hashes.SHA384()))
+        return True
+    except (InvalidSignature, ValueError, TypeError):
+        return False
+
+
+def verify_permanent_info(peer_id: str, data: bytes, sig: bytes) -> bytes | None:
+    """Verify `peer_id == derive_peer_id(data, sig)` and the self-signature on `permanentInfo`.
+    Returns the verified signing SPKI bytes on success, or None on any failure."""
+    if not peer_id or not data or not sig:
+        return None
+    algo = peer_id.split(":", 1)[0] if ":" in peer_id else ""
+    if algo not in _TPHASH:
+        return None
+    if not hmac.compare_digest(derive_peer_id(data, sig, algo), peer_id):
+        return None
+    try:
+        parsed = parse_permanent_info_data(data)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    signing_spki = parsed.get("signing_spki")
+    if not isinstance(signing_spki, bytes) or not signing_spki:
+        return None
+    if not verify_signed_blob(signing_spki, PERMANENT_INFO_SIG_TYPE, data, sig):
+        return None
+    return signing_spki
 
 
 @dataclasses.dataclass
@@ -283,10 +386,14 @@ def parse_stable_info_data(data: bytes) -> dict:
                 out[names_varint[field]] = val
         elif wire == _WT_LEN:
             ln, pos = _pb_read_varint(data, pos)
+            if ln > n - pos:
+                raise ValueError("truncated stable info field")
             chunk = data[pos:pos + ln]
             pos += ln
             if field in names_str:
                 out[names_str[field]] = chunk.decode("utf-8")
+        else:
+            pos = _pb_skip(data, pos, wire)
     return out
 
 
@@ -343,6 +450,8 @@ def parse_dynamic_info_data(data: bytes) -> dict:
                 out["clock"] = val
         elif wire == _WT_LEN:
             ln, pos = _pb_read_varint(data, pos)
+            if ln > n - pos:
+                raise ValueError("truncated dynamic info field")
             chunk = data[pos:pos + ln]
             pos += ln
             if field == _D_INCLUDED:
@@ -351,4 +460,6 @@ def parse_dynamic_info_data(data: bytes) -> dict:
                 out["excluded"].append(chunk.decode("utf-8"))
             elif field == _D_PREAPPROVALS:
                 out["preapprovals"].append(chunk.decode("utf-8"))
+        else:
+            pos = _pb_skip(data, pos, wire)
     return out

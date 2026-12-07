@@ -26,6 +26,7 @@ def test_request_once_uses_and_closes_an_isolated_session(monkeypatch):
     assert response.content == b"response"
     assert events[0][0:2] == ("mount", "https://")
     assert events[1] == (
-        "request", "POST", "https://example.invalid", {"timeout": 10},
+        "request", "POST", "https://example.invalid",
+        {"timeout": 10, "allow_redirects": False},
     )
     assert events[2] == ("close",)

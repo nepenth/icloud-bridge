@@ -15,9 +15,11 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import hmac
 import os
 import plistlib
 import uuid as _uuid
+from urllib.parse import urlsplit
 
 from ..errors import AppleError
 from ..auth.headers import service_client_info
@@ -35,6 +37,13 @@ _N_HEX = (
 N = int(_N_HEX, 16)
 g = 2
 _N_BYTES = (N.bit_length() + 7) // 8
+
+_ALLOWED_ESCROW_SUFFIXES = (".icloud.com", ".icloud.com.cn")
+_IRREVERSIBLE_COMMANDS = frozenset({"recover", "delete", "enroll"})
+_MIN_ROUNDS = 1
+_MAX_ROUNDS = 5_000_000
+_MIN_ENTROPY_LEN = 32
+_MAX_ENTROPY_LEN = 256
 
 
 def _H(*parts: bytes) -> bytes:
@@ -58,17 +67,34 @@ def _int(b: bytes) -> int:
     return int.from_bytes(b, "big")
 
 
+def _validate_escrow_host(host: str) -> str:
+    if not isinstance(host, str) or not host.strip():
+        raise EscrowGateError("missing escrowproxy host URL")
+    parts = urlsplit(host.strip())
+    hostname = (parts.hostname or "").lower().rstrip(".")
+    if (parts.scheme != "https" or not hostname or parts.username or parts.password
+            or not any(hostname.endswith(s) for s in _ALLOWED_ESCROW_SUFFIXES)):
+        raise EscrowGateError(f"refusing untrusted escrowproxy host: {host!r}")
+    return host.strip().rstrip("/")
+
+
 def unpack_message(bin_: bytes, header_len: int, section_count: int):
     """msg_from_bin: -> (header, [section bytes]). Layout: len(4) | header | (n+1) BE offsets
     | body, where each section in the body is len(4)||data."""
-    header = bin_[4:header_len + 4]
     total_header_size = header_len + 4 + (section_count + 1) * 4
+    if len(bin_) < total_header_size:
+        raise EscrowGateError("truncated escrow message")
+    header = bin_[4:header_len + 4]
     offsets_region = bin_[header_len + 4:header_len + 4 + section_count * 4]
     sections = []
     for i in range(section_count):
         offset = _int(offsets_region[i * 4:i * 4 + 4])
         start = total_header_size + offset
+        if start + 4 > len(bin_):
+            raise EscrowGateError("escrow section offset out of bounds")
         size = _int(bin_[start:start + 4])
+        if start + 4 + size > len(bin_):
+            raise EscrowGateError("escrow section length out of bounds")
         sections.append(bin_[start + 4:start + 4 + size])
     return header, sections
 
@@ -119,18 +145,26 @@ class SrpClient:
         return _trim(self.A)
 
     def process(self, username: bytes, password: bytes, salt: bytes, b_pub: bytes):
-        """Return (K, M1). A/B are fed trimmed (not padded) into compute_u/compute_m1; escrowproxy
-        hashes the trimmed form."""
+        """Return (K, M1). Enforces RFC 5054 SRP-6a aborts on degenerate A/B/u/S."""
+        A = self.A
+        if A % N == 0:
+            raise EscrowGateError("SRP abort: degenerate client public value A")
         B = _int(b_pub)
-        a_pub = _trim(self.A)                         # a_pub.to_bytes_be()
+        if B <= 1 or B >= N or B % N == 0:
+            raise EscrowGateError("SRP abort: invalid server public value B")
+        a_pub = _trim(A)                              # a_pub.to_bytes_be()
         b_pub_norm = _trim(B)                         # b_pub.to_bytes_be() - re-serialized, trimmed
-        k = _int(_H(_pad(N), _pad(g)))               # compute_k: H(N || PAD(g))
+        k = _int(_H(_pad(N), _pad(g)))                # compute_k: H(N || PAD(g))
         x = _int(_H(salt, _H(username + b":" + password)))
-        u = _int(_H(a_pub, b_pub_norm))              # compute_u: H(trim(A) || trim(B)), NO padding
+        u = _int(_H(a_pub, b_pub_norm))               # compute_u: H(trim(A) || trim(B)), NO padding
+        if u == 0:
+            raise EscrowGateError("SRP abort: u == 0")
         # S = (B - k*g^x)^(a + u*x) mod N
         base = (B - (k * pow(g, x, N)) % N) % N
         S = pow(base, self.a + u * x, N)
-        K = _H(_trim(S))                             # D::digest(S.to_bytes_be())
+        if S == 0:
+            raise EscrowGateError("SRP abort: degenerate shared secret S")
+        K = _H(_trim(S))                              # D::digest(S.to_bytes_be())
         # compute_m1: H( (H(N_trimmed) XOR H(PAD(g))) || H(username) || salt || trim(A) || trim(B) || K )
         h_xor = bytes(p ^ q for p, q in zip(_H(_pad(N)), _H(_pad(g))))
         M1 = _H(h_xor, _H(username), salt, a_pub, b_pub_norm, K)
@@ -148,13 +182,17 @@ def encode_fetch_viable_bottles_request() -> bytes:
 
 
 def _aes_cbc_decrypt(key: bytes, iv: bytes, ct: bytes) -> bytes:
+    from cryptography.hazmat.primitives import padding as sym_padding
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    if not ct or len(ct) % 16 != 0:
+        raise EscrowGateError("invalid AES-CBC ciphertext length")
     dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
     out = dec.update(ct) + dec.finalize()
-    pad = out[-1]                       # PKCS7 unpad (OpenSSL default)
-    if 1 <= pad <= 16 and out[-pad:] == bytes([pad]) * pad:
-        out = out[:-pad]
-    return out
+    unpadder = sym_padding.PKCS7(128).unpadder()
+    try:
+        return unpadder.update(out) + unpadder.finalize()
+    except ValueError as e:
+        raise EscrowGateError("invalid PKCS#7 padding in escrow payload") from e
 
 
 class EscrowGateError(AppleError):
@@ -164,11 +202,9 @@ class EscrowGateError(AppleError):
 class EscrowRecovery:
     """Drives the two-POST escrowproxy SRP that turns the passcode into the bottle entropy.
 
-     Every `try_recover_escrow` call consumes one of 10 irreversible attempts (the 10th failed
+    Every `try_recover_escrow` call consumes one of 10 irreversible attempts (the 10th failed
     attempt destroys the record forever). It refuses to run unless `confirm_irreversible=True` is
-    passed explicitly - the CLI only sets that after an interactive typed confirmation. The
-    non-destructive `list_records` (GETRECORDS) spends no attempt. `host` is the M1 escrow
-    webservices URL; auth is HTTP Basic(apple-id email : fresh GSA PET).
+    passed explicitly - enforced inside `_invoke` as well as `try_recover_escrow`.
     """
 
     USER_ACTION = "com.apple.sbd: escrow recovery"
@@ -180,7 +216,7 @@ class EscrowRecovery:
     ESCROW_SERVICE_IDENTITY = "com.apple.AuthKit/1 (com.apple.sbd/638.100.48)"
 
     def __init__(self, host: str, email: str, pet: str, anisette, *, timeout: int = 30):
-        self.host = host.rstrip("/")
+        self.host = _validate_escrow_host(host)
         self.email = email
         self.pet = pet
         self.anisette = anisette
@@ -201,14 +237,24 @@ class EscrowRecovery:
         )
         return h
 
-    def _invoke(self, command: str, request: dict) -> dict:
+    def _invoke(self, command: str, request: dict, *, confirm_irreversible: bool = False) -> dict:
         """POST a single escrowproxy command. LIVE."""
         import requests
+        if command in _IRREVERSIBLE_COMMANDS and not confirm_irreversible:
+            raise EscrowGateError(
+                f"REFUSED: escrowproxy/{command} is irreversible and requires confirm_irreversible=True"
+            )
         body = plistlib.dumps(request)
-        # verify=True: carries the PET + drives the irreversible flow, must not be MITM'd
-        resp = requests.post(f"{self.host}/escrowproxy/api/{command}",
-                             headers=self._headers(), data=body,
-                             auth=(self.email, self.pet), verify=True, timeout=self.timeout)
+        # verify=True & allow_redirects=False: carries the PET + drives the irreversible flow
+        resp = requests.post(
+            f"{self.host}/escrowproxy/api/{command}",
+            headers=self._headers(),
+            data=body,
+            auth=(self.email, self.pet),
+            verify=True,
+            allow_redirects=False,
+            timeout=self.timeout,
+        )
         data = plistlib.loads(resp.content)
         if not (200 <= resp.status_code < 300):
             raise EscrowGateError(f"escrowproxy/{command} HTTP {resp.status_code}: {data}")
@@ -224,10 +270,7 @@ class EscrowRecovery:
 
     def list_records(self, label: str = "com.apple.securebackup.record") -> list[dict]:
         """GETRECORDS - list the account's escrow records with the metadata that identifies each
-        backed-up device. NON-DESTRUCTIVE: spends no escrow attempt and needs no passcode.
-
-        Returns `[{"label": <bottle id>, "meta": {...}}]`; `meta` keys include `serial`, `build`,
-        `com.apple.securebackup.timestamp`, `passcode_generation`, `bottleID`, `ClientMetadata`."""
+        backed-up device. NON-DESTRUCTIVE: spends no escrow attempt and needs no passcode."""
         txn = str(_uuid.uuid4()).upper()
         resp = self._invoke("get_records", self._request("get_records", label, txn))
         # escrowproxy returns the camelCase key `metadataList`.
@@ -250,6 +293,9 @@ class EscrowRecovery:
                 "REFUSED: try_recover_escrow consumes one of 10 irreversible escrow attempts "
                 "(the 10th failed passcode destroys the record forever). Pass "
                 "confirm_irreversible=True only after the user has explicitly confirmed.")
+        if not isinstance(passcode, (bytes, bytearray)) or not bytes(passcode).strip():
+            raise EscrowGateError("REFUSED: empty passcode - aborting before spending an attempt")
+        passcode = bytes(passcode)
 
         txn = str(_uuid.uuid4()).upper()
         client = SrpClient.new(os.urandom(32))
@@ -273,13 +319,17 @@ class EscrowRecovery:
         payload = KeyVaultMessage(bytes(hdr))
         payload.section_sized(id_section, 20)
         payload.section(M1)
-        rec = self._invoke("recover", self._request(
-            "recover", label, txn, blob=base64.b64encode(payload.pack()).decode()))
+        rec = self._invoke(
+            "recover",
+            self._request("recover", label, txn, blob=base64.b64encode(payload.pack()).decode()),
+            confirm_irreversible=True,
+        )
 
-        # 4) verify server proof + decrypt with the SRP session key K
+        # 4) verify server proof (constant-time) + decrypt with the SRP session key K
         h, payloads = unpack_message(base64.b64decode(rec["respBlob"]),
                                      40 if club_type_id == 1 else 24, 3)
-        if SrpClient.server_proof(client.public_a(), M1, K) != payloads[0]:
+        expected_m2 = SrpClient.server_proof(client.public_a(), M1, K)
+        if len(expected_m2) != len(payloads[0]) or not hmac.compare_digest(expected_m2, payloads[0]):
             raise EscrowGateError("escrowproxy server proof (M2) mismatch - aborting")
         version = _int(h[4:8])
         if version == 0:
@@ -293,9 +343,18 @@ class EscrowRecovery:
         # 5) inner blob -> PBKDF2(passcode) -> AES-128-CBC -> EscrowBottle plist
         ih, ipayloads = unpack_message(inner, 16, 6)
         rounds = _int(ih[8:12])
+        if rounds < _MIN_ROUNDS or rounds > _MAX_ROUNDS:
+            raise EscrowGateError(f"escrow PBKDF2 rounds out of safe bounds: {rounds}")
         salt2 = ipayloads[1]
+        if len(salt2) < 16:
+            raise EscrowGateError("escrow inner salt too short")
         derived = hashlib.pbkdf2_hmac("sha256", passcode, salt2, rounds, dklen=16)
         bottle_plist = _aes_cbc_decrypt(derived, salt2[:16], ipayloads[3])
         bottle = plistlib.loads(bottle_plist)
-        entropy = bottle["BottledPeerEntropy"]
+        if not isinstance(bottle, dict):
+            raise EscrowGateError("escrow bottle plist is not a dict")
+        entropy = bottle.get("BottledPeerEntropy")
+        if (not isinstance(entropy, (bytes, bytearray))
+                or not (_MIN_ENTROPY_LEN <= len(entropy) <= _MAX_ENTROPY_LEN)):
+            raise EscrowGateError("invalid BottledPeerEntropy in escrow bottle")
         return bytes(entropy)

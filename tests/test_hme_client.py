@@ -71,10 +71,30 @@ class ListTests(unittest.TestCase):
         with self.assertRaisesRegex(HmeError, "-1"):
             HmeClient("https://p1-maildomainws.icloud.com", http).list()
 
-    def test_success_false_with_no_error_field_shows_raw_body(self):
-        http = _FakeHttp(_FakeResponse(200, {"success": False}))
-        with self.assertRaisesRegex(HmeError, "success"):
+    def test_success_false_with_no_error_field_does_not_leak_raw_body(self):
+        http = _FakeHttp(_FakeResponse(200, {"success": False, "secret": "sensitive"}))
+        with self.assertRaises(HmeError) as ctx:
             HmeClient("https://p1-maildomainws.icloud.com", http).list()
+        self.assertNotIn("sensitive", str(ctx.exception))
+
+    def test_rejects_non_icloud_base_url(self):
+        http = _FakeHttp(_FakeResponse(200, {"success": True, "result": {"hmeEmails": []}}))
+        for bad in ("http://p1-maildomainws.icloud.com", "https://icloud.com.evil.example",
+                    "https://127.0.0.1"):
+            with self.assertRaises(HmeError):
+                HmeClient(bad, http)
+
+    def test_is_active_requires_strict_bool(self):
+        http = _FakeHttp(_FakeResponse(200, {
+            "success": True,
+            "result": {"hmeEmails": [
+                {"anonymousId": "a", "hme": "x@icloud.com", "isActive": "false"},
+                {"anonymousId": "b", "hme": "y@icloud.com", "isActive": True},
+            ]},
+        }))
+        aliases = HmeClient("https://p1-maildomainws.icloud.com", http).list()
+        self.assertFalse(aliases[0].is_active)
+        self.assertTrue(aliases[1].is_active)
 
     def test_non_json_raises(self):
         http = _FakeHttp(_FakeResponse(200, json_body=None))

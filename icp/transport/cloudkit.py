@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import os
 import uuid as _uuid
+import zlib
 
 import requests
 
@@ -22,6 +23,9 @@ from ..errors import AppleError
 
 # These requests carry the cloudKitToken; only set False for a debugging proxy.
 VERIFY_TLS = True
+
+_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MiB gzip-bomb ceiling
+_MAX_FRAME_BYTES = 32 * 1024 * 1024
 
 CKCODE_INVOKE_URL = "https://gateway.icloud.com/ckcoderouter/api/client/code/invoke"
 CKDATABASE_SYNC_URL = "https://gateway.icloud.com/ckdatabase/api/client/record/sync"
@@ -47,10 +51,23 @@ FIELD_ZONE_RETRIEVE_CHANGES = 203
 RESULT_SUCCESS = 1
 
 
+def _check_header_token(value: str, name: str) -> str:
+    if not isinstance(value, str) or not value or "\r" in value or "\n" in value:
+        raise CloudKitError(f"invalid {name} header value")
+    return value
+
+
 def maybe_gunzip(payload: bytes) -> bytes:
-    """Decompress if the body is gzip"""
+    """Decompress if the body is gzip, enforcing a hard output size cap against gzip bombs."""
     if payload[:2] == b"\x1f\x8b":
-        return gzip.decompress(payload)
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = decomp.decompress(payload, _MAX_DECOMPRESSED_BYTES + 1)
+        if len(out) > _MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+            raise CloudKitError("CloudKit gzip response exceeded maximum allowed size")
+        tail = decomp.flush(_MAX_DECOMPRESSED_BYTES - len(out) + 1)
+        if len(out) + len(tail) > _MAX_DECOMPRESSED_BYTES:
+            raise CloudKitError("CloudKit gzip response exceeded maximum allowed size")
+        return out + tail
     return payload
 
 
@@ -60,17 +77,26 @@ def delimit(message: bytes) -> bytes:
 
 
 def undelimit(buf: bytes) -> list[bytes]:
-    """Split a stream of length-delimited messages (the response body)."""
+    """Split a stream of length-delimited messages (the response body) with strict bounds."""
     out, pos, n = [], 0, len(buf)
     while pos < n:
-        shift = val = 0
+        shift = val = count = 0
         while True:
-            b = buf[pos]; pos += 1
+            if pos >= n:
+                raise CloudKitError("truncated delimited length varint")
+            count += 1
+            if count > 10:
+                raise CloudKitError("delimited length varint exceeds 64 bits")
+            b = buf[pos]
+            pos += 1
             val |= (b & 0x7F) << shift
             if not (b & 0x80):
                 break
             shift += 7
-        out.append(buf[pos:pos + val]); pos += val
+        if val > _MAX_FRAME_BYTES or val > n - pos:
+            raise CloudKitError("truncated or oversized delimited CloudKit frame")
+        out.append(buf[pos:pos + val])
+        pos += val
     return out
 
 
@@ -160,6 +186,8 @@ def ck_app_init(container: str, bundle: str, dsid: str, mme_token: str, anisette
                 *, timeout: int = 30) -> str:
     """ckAppInit handshake -> the per-container `cloudKitUserId` CloudKit wants in
     `x-cloudkit-userid` (it is NOT the dsid). Authed with Basic(dsid, mmeAuthToken)."""
+    _check_header_token(str(dsid), "dsid")
+    _check_header_token(mme_token, "mmeAuthToken")
     headers = _container_headers(
         bundle=bundle,
         container=container,
@@ -170,14 +198,21 @@ def ck_app_init(container: str, bundle: str, dsid: str, mme_token: str, anisette
     headers.update(anisette.headers())
     try:
         resp = requests.post(CK_APP_INIT_URL, params={"container": container}, headers=headers,
-                             data="", verify=VERIFY_TLS, timeout=timeout)
+                             data="", verify=VERIFY_TLS, timeout=timeout, allow_redirects=False)
     except requests.RequestException as e:
         raise CloudKitError(f"network error talking to ckAppInit: {e}") from e
     _raise_for_throttle(resp, "ckAppInit")
     if resp.status_code == 401:
         raise CloudKitError("ckAppInit rejected the mmeAuthToken (HTTP 401) - re-run "
                             "`icp login` to refresh it", http_status=401)
-    return resp.json()["cloudKitUserId"]
+    if not (200 <= resp.status_code < 300):
+        raise CloudKitError(f"ckAppInit failed (HTTP {resp.status_code})",
+                            http_status=resp.status_code)
+    data = resp.json()
+    uid = data.get("cloudKitUserId") if isinstance(data, dict) else None
+    if not isinstance(uid, str) or not uid or "\r" in uid or "\n" in uid:
+        raise CloudKitError("ckAppInit returned invalid cloudKitUserId")
+    return uid
 
 
 def _raise_for_throttle(resp, what: str) -> None:
@@ -223,15 +258,19 @@ class CloudKitResult:
 
 
 def parse_response_operation(raw: bytes) -> CloudKitResult:
+    """Parse ResponseOperation. Fails closed if the result field (3) is missing."""
+    if not raw:
+        return CloudKitResult(code=0, error_description="empty response operation", fields={})
     f = decode_fields(raw)
-    code, err = RESULT_SUCCESS, None
     result_blob = first(f, 3)
-    if result_blob is not None:
-        rf = decode_fields(result_blob)
-        code = first(rf, 1, RESULT_SUCCESS)
-        err_blob = first(rf, 2)
-        if err_blob is not None:
-            err = first_str(decode_fields(err_blob), 4)
+    if result_blob is None:
+        return CloudKitResult(code=0, error_description="missing result block", fields=f)
+    rf = decode_fields(result_blob)
+    code = first(rf, 1, 0)
+    err = None
+    err_blob = first(rf, 2)
+    if err_blob is not None:
+        err = first_str(decode_fields(err_blob), 4)
     return CloudKitResult(code=code, error_description=err, fields=f)
 
 
@@ -241,8 +280,8 @@ class CloudKitTransport:
 
     def __init__(self, ck_token: str, user_id: str, device: DeviceConfig, anisette,
                  *, container: str = CUTTLEFISH_CONTAINER, timeout: int = 30):
-        self.ck_token = ck_token
-        self.user_id = user_id
+        self.ck_token = _check_header_token(ck_token, "cloudKitToken")
+        self.user_id = _check_header_token(user_id, "cloudKitUserId")
         self.device = device
         self.anisette = anisette
         self.container = container
@@ -272,13 +311,20 @@ class CloudKitTransport:
         body = gzip.compress(delimit(req))
         try:
             resp = requests.post(url, headers=self._headers(bundle, routing_hint, database_scope),
-                                 data=body, verify=VERIFY_TLS, timeout=self.timeout)
+                                 data=body, verify=VERIFY_TLS, timeout=self.timeout,
+                                 allow_redirects=False)
         except requests.RequestException as e:
             raise CloudKitError(f"network error talking to {url}: {e}") from e
         _raise_for_throttle(resp, url)
+        if not (200 <= resp.status_code < 300):
+            raise CloudKitError(f"CloudKit HTTP {resp.status_code}", http_status=resp.status_code)
         try:
             messages = undelimit(maybe_gunzip(resp.content))
+            if not messages:
+                raise CloudKitError("empty CloudKit response body")
             result = parse_response_operation(messages[0])
+        except CloudKitError:
+            raise
         except Exception as e:   # HTML error page, truncated body ...
             raise CloudKitError(f"unreadable CloudKit response (HTTP {resp.status_code})",
                                 http_status=resp.status_code) from e

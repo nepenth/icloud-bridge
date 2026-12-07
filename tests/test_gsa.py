@@ -164,7 +164,7 @@ def _authentication_transport(monkeypatch):
         requests.append(payload)
         if payload["o"] == "init":
             return _plist_response({"Status": {"ec": 0}, "sp": "s2k", "s": b"salt",
-                                    "i": 1, "B": b"public-B", "c": "challenge"})
+                                    "i": 20000, "B": b"public-B", "c": "challenge"})
         return _plist_response({"Status": {"ec": 0}, "M2": b"server-proof", "spd": b"encrypted"})
 
     monkeypatch.setattr(gsa.apple_tls, "request_once", request)

@@ -5,11 +5,14 @@ server provisioning data (spd), which contains the account DSID and the PET
 (password-equivalent token).
 """
 
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
 import logging
 import plistlib as plist
+import re
 
 import requests
 import srp._pysrp as srp
@@ -28,6 +31,10 @@ srp.rfc5054_enable()
 srp.no_username_in_x()
 logger = logging.getLogger(__name__)
 
+MIN_SRP_ITERATIONS = 10_000
+MAX_SRP_ITERATIONS = 1_000_000
+_TWOFA_CODE_RE = re.compile(r"^\d{6}$")
+
 
 class GSAError(AppleError):
     pass
@@ -35,6 +42,19 @@ class GSAError(AppleError):
 
 class GSAServiceError(GSAError):
     pass
+
+
+def _sanitize_msg(value) -> str:
+    s = str(value or "")
+    cleaned = "".join(ch if ch.isprintable() and ord(ch) >= 0x20 else " " for ch in s)
+    return " ".join(cleaned.split())[:200]
+
+
+def _validate_twofa_code(code: str) -> str:
+    if (not isinstance(code, str) or "\r" in code or "\n" in code
+            or not _TWOFA_CODE_RE.fullmatch(code.strip())):
+        raise GSAError("invalid 2FA code format (expected 6 digits)")
+    return code.strip()
 
 
 class GSAClient:
@@ -78,6 +98,7 @@ class GSAClient:
             resp = apple_tls.request_once(
                 "POST", const.GSA_ENDPOINT,
                 headers=headers, data=plist.dumps(body), timeout=10,
+                allow_redirects=False,
             )
         except (requests.ConnectionError, requests.Timeout) as e:
             raise GSAServiceError(f"GSA {operation} request failed: {e}") from e
@@ -87,8 +108,8 @@ class GSAClient:
         try:
             payload = plist.loads(resp.content)
         except (plist.InvalidFileException, ValueError, TypeError) as e:
-            content_type = resp.headers.get("Content-Type", "unknown content type")
-            retry_after = resp.headers.get("Retry-After")
+            content_type = _sanitize_msg(resp.headers.get("Content-Type", "unknown content type"))
+            retry_after = _sanitize_msg(resp.headers.get("Retry-After"))
             retry_hint = f", Retry-After {retry_after}" if retry_after else ""
             error_type = GSAServiceError if resp.status_code >= 500 else GSAError
             raise error_type(
@@ -121,13 +142,21 @@ class GSAClient:
         if "sp" not in init:
             raise GSAError(f"{stage}: init failed: {_status(init)}")
         if init["sp"] not in ("s2k", "s2k_fo"):
-            raise GSAError(f"unsupported protocol {init['sp']}")
+            raise GSAError(f"unsupported protocol {_sanitize_msg(init['sp'])}")
+        iterations = init.get("i")
+        if (not isinstance(iterations, int) or isinstance(iterations, bool)
+                or iterations < MIN_SRP_ITERATIONS or iterations > MAX_SRP_ITERATIONS):
+            raise GSAError(f"rejected SRP iteration count: {iterations!r}")
+        salt = init.get("s")
+        b_val = init.get("B")
+        if not isinstance(salt, (bytes, bytearray)) or not isinstance(b_val, (bytes, bytearray)):
+            raise GSAError("GSA init returned invalid salt or public B")
 
         # We could not derive the password without the salt, so inject it now.
-        usr.p = _encrypt_password(password, init["s"], init["i"], init["sp"])
-        M = usr.process_challenge(init["s"], init["B"])
+        usr.p = _encrypt_password(password, bytes(salt), iterations, init["sp"])
+        M = usr.process_challenge(bytes(salt), bytes(b_val))
         if M is None:
-            raise GSAError("failed to process SRP challenge (wrong password?)")
+            raise GSAError("failed to process SRP challenge (invalid server parameter B)")
 
         complete = self._request(
             {"c": init["c"], "M1": M, "u": username, "o": "complete"},
@@ -142,44 +171,59 @@ class GSAClient:
             raise GSAError("server session verification failed (imposter?)")
 
         self.last_session_key = usr.get_session_key()
-        spd = plist.loads(_decrypt_cbc(usr, complete["spd"]), fmt=plist.FMT_XML)
+        try:
+            spd_raw = _decrypt_cbc(usr, complete["spd"])
+            spd = plist.loads(spd_raw, fmt=plist.FMT_XML)
+            if not isinstance(spd, dict):
+                raise ValueError("spd is not a dict")
+        except Exception as e:
+            self.last_session_key = None
+            raise GSAError("failed to decrypt or parse GSA provisioning data") from e
         logger.debug("GSA spd top-level keys: %s", list(spd))
         return complete, spd
 
     def trigger_trusted_factor(self, dsid: str, idms_token: str) -> None:
-        apple_tls.get(
+        resp = apple_tls.get(
             "https://gsa.apple.com/auth/verify/trusteddevice",
             headers=self._twofa_headers(dsid, idms_token),
             timeout=10,
+            allow_redirects=False,
         )
+        if resp is not None and not resp.ok:
+            raise GSAError(f"trusted-device 2FA trigger failed (HTTP {resp.status_code})")
 
     def submit_trusted_factor(self, code: str, dsid: str, idms_token: str) -> None:
+        clean_code = _validate_twofa_code(code)
         h = self._twofa_headers(dsid, idms_token)
-        h["security-code"] = code
+        h["security-code"] = clean_code
         resp = apple_tls.get(
             "https://gsa.apple.com/grandslam/GsService2/validate",
-            headers=h, timeout=10,
+            headers=h, timeout=10, allow_redirects=False,
         )
         _check_code(resp, "trusted-device")
 
     def trigger_sms_factor(self, dsid: str, idms_token: str, phone_id: int = 1) -> None:
-        apple_tls.put(
+        resp = apple_tls.put(
             "https://gsa.apple.com/auth/verify/phone/",
             json={"phoneNumber": {"id": phone_id}, "mode": "sms"},
             headers=self._twofa_headers(dsid, idms_token),
             timeout=10,
+            allow_redirects=False,
         )
+        if resp is not None and not resp.ok:
+            raise GSAError(f"SMS 2FA trigger failed (HTTP {resp.status_code})")
 
     def submit_sms_factor(self, code: str, dsid: str, idms_token: str, phone_id: int = 1) -> None:
+        clean_code = _validate_twofa_code(code)
         body = {
             "phoneNumber": {"id": phone_id},
             "mode": "sms",
-            "securityCode": {"code": code},
+            "securityCode": {"code": clean_code},
         }
         resp = apple_tls.post(
             "https://gsa.apple.com/auth/verify/phone/securitycode",
             json=body, headers=self._twofa_headers(dsid, idms_token),
-            timeout=10,
+            timeout=10, allow_redirects=False,
         )
         _check_code(resp, "SMS")
 
@@ -224,14 +268,22 @@ def _decrypt_cbc(usr, data: bytes) -> bytes:
 
 def _status(r: dict) -> str:
     s = r.get("Status", r)
-    return f"ec={s.get('ec')} em={s.get('em')!r} au={s.get('au')!r}"
+    if not isinstance(s, dict):
+        return "unknown status"
+    return f"ec={s.get('ec')} em={_sanitize_msg(s.get('em'))!r} au={_sanitize_msg(s.get('au'))!r}"
 
 
 def _check_code(resp, kind: str) -> None:
-    """A rejected code comes back as HTTP 200 with a bare plist."""
+    """A rejected code comes back as HTTP 200 with a bare plist; fail closed on invalid replies."""
+    if not resp.ok:
+        raise GSAError(f"{kind} 2FA code rejected: HTTP {resp.status_code}")
+    raw = resp.content or b""
+    if not raw.strip():
+        return
     try:
-        body = plist.loads(resp.content)
-    except Exception:  # noqa: BLE001 - a rejected identity token answers 401 with no body
-        body = {}
-    if body.get("ec") or not resp.ok:
-        raise GSAError(f"{kind} 2FA code rejected: {body.get('em') or resp.status_code}")
+        body = plist.loads(raw)
+    except Exception as e:
+        raise GSAError(f"{kind} 2FA validation returned unreadable response") from e
+    if not isinstance(body, dict) or body.get("ec"):
+        msg = _sanitize_msg(body.get("em")) if isinstance(body, dict) else "invalid response"
+        raise GSAError(f"{kind} 2FA code rejected: {msg or resp.status_code}")

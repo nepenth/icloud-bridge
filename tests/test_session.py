@@ -56,9 +56,40 @@ class MasterKeyTests(unittest.TestCase):
         f = self._key_file()
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b"\x00short")
+        f.chmod(0o600)
         session.save({"a": 1})  # used to raise ValueError: key must be exactly 32 bytes
         self.assertEqual(len(base64.b64decode(f.read_bytes())), 32)
         self.assertEqual(session.load(), {"a": 1})
+
+    def test_world_readable_key_file_is_rejected(self):
+        from icp.auth import session
+        session.save({"a": 1})
+        self._key_file().chmod(0o644)
+        with self.assertRaises(PermissionError):
+            session.load()
+
+    def test_require_keyring_blocks_fallback_file(self):
+        from icp.auth import session
+        os.environ["ICP_REQUIRE_KEYRING"] = "1"
+        try:
+            with self.assertRaises(session.SessionError):
+                session.save({"a": 1})
+        finally:
+            os.environ.pop("ICP_REQUIRE_KEYRING", None)
+
+    def test_domain_separated_boxes_cannot_be_swapped(self):
+        from icp import paths
+        from icp.auth import session
+        from icp.vault import store as vault
+        from icp.vault.host import Credential, CredentialStore
+
+        session.save({"username": "alice@example.com"})
+        vault.save_vault(CredentialStore([Credential("example.com", "alice", "pw", "Example")]))
+        # Copying vault.enc over session.enc must fail decrypt because subkeys differ.
+        paths.session_file().write_bytes(paths.vault_file().read_bytes())
+        paths.session_file().chmod(0o600)
+        with self.assertRaises(session.SessionError):
+            session.load()
 
     def test_key_change_raises_session_error(self):
         from icp.auth import session
@@ -67,7 +98,8 @@ class MasterKeyTests(unittest.TestCase):
         with self.assertRaises(session.SessionError):
             session.load()
 
-    def test_undecryptable_caches_are_discarded(self):
+    def test_undecryptable_caches_fail_closed_and_stay_intact(self):
+        from icp import paths
         from icp.auth import session
         from icp.hme import store as hme
         from icp.hme.client import HmeAlias
@@ -82,8 +114,13 @@ class MasterKeyTests(unittest.TestCase):
         self.assertEqual(len(vault.load_vault()), 1)
 
         self._key_file().write_bytes(base64.b64encode(os.urandom(32)))
-        self.assertEqual(len(vault.load_vault()), 0)  # dropped, rebuilt by the next sync
-        self.assertEqual(hme.load_aliases(), [])
+        with self.assertRaises(session.SessionError):
+            vault.load_vault()
+        with self.assertRaises(session.SessionError):
+            hme.load_aliases()
+        # Files must not be silently deleted on decrypt failure.
+        self.assertTrue(paths.vault_file().exists())
+        self.assertTrue(paths.aliases_file().exists())
 
 
 if __name__ == "__main__":
