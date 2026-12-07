@@ -11,7 +11,7 @@ import json
 import re
 
 import requests
-import srp._pysrp as srp
+from . import _pysrp as srp
 
 from ..errors import AppleError
 from .icloud import is_trusted_apple_url

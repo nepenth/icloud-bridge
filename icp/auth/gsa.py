@@ -15,7 +15,7 @@ import plistlib as plist
 import re
 
 import requests
-import srp._pysrp as srp
+from . import _pysrp as srp
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
