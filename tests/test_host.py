@@ -36,6 +36,38 @@ class DomainMatchTests(unittest.TestCase):
     def test_empty(self):
         self.assertFalse(host.domains_match("", "example.com"))
 
+    def test_public_suffix_and_multitenant_isolation(self):
+        self.assertFalse(host.domains_match("evil.github.io", "github.io"))
+        self.assertFalse(host.domains_match("alice.github.io", "bob.github.io"))
+        self.assertFalse(host.domains_match("bank.com", "com"))
+        self.assertFalse(host.domains_match("bank.co.uk", "co.uk"))
+        self.assertFalse(host.domains_match("a.co.uk", "b.co.uk"))
+        self.assertTrue(host.domains_match("login.bank.co.uk", "bank.co.uk"))
+        self.assertTrue(host.domains_match("sub.alice.github.io", "alice.github.io"))
+
+    def test_ip_hosts_only_match_exact(self):
+        self.assertFalse(host.domains_match("10.0.0.1", "1"))
+        self.assertFalse(host.domains_match("1.2.3.4", "2.3.4"))
+        self.assertTrue(host.domains_match("10.0.0.1", "10.0.0.1"))
+
+    def test_userinfo_port_and_scheme_enforcement(self):
+        self.assertFalse(host.domains_match("evil.com", "https://bank.com@evil.com"))
+        self.assertFalse(host.domains_match("https://bank.com@evil.com", "evil.com"))
+        self.assertFalse(host.domains_match("http://bank.com", "https://bank.com"))
+        self.assertFalse(host.domains_match("https://admin.example.com", "https://admin.example.com:8443"))
+        self.assertFalse(host.domains_match("https://admin.example.com:8443", "https://admin.example.com"))
+        self.assertTrue(host.domains_match("https://admin.example.com:8443", "https://admin.example.com:8443"))
+
+    def test_label_fallback_blocks_phishing_subdomains(self):
+        store = CredentialStore([
+            Credential("", "me@example.com", "pw", "Cloudflare"),
+            Credential("", "me@bank.com", "pw2", "Chase Bank"),
+        ])
+        self.assertEqual(store.match("cloudflare.evil-phisher.com"), [])
+        self.assertEqual(store.match("paypal.attacker.tld"), [])
+        self.assertEqual(store.match("bank.com"), [])
+        self.assertEqual(len(store.match("dash.cloudflare.com")), 1)
+
 
 class StoreTests(unittest.TestCase):
     def setUp(self):
@@ -181,9 +213,39 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(host.handle({"cmd": "ping"}, self.store), {"ok": True, "count": 1})
 
     def test_match(self):
-        r = host.handle({"cmd": "match", "domain": "example.com"}, self.store)
+        r = host.handle({"cmd": "match", "domain": "https://example.com"}, self.store)
         self.assertTrue(r["ok"])
-        self.assertEqual(r["credentials"][0]["password"], "pw1")
+        cred = r["credentials"][0]
+        self.assertEqual(cred["username"], "alice")
+        self.assertNotIn("password", cred)
+        self.assertNotIn("notes", cred)
+        self.assertNotIn("totp", cred)
+        self.assertIn("id", cred)
+
+        got = host.handle({"cmd": "get_credential", "domain": "https://example.com",
+                           "id": cred["id"]}, self.store)
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["credential"]["password"], "pw1")
+        self.assertNotIn("notes", got["credential"])
+
+    def test_get_credential_rejects_cross_domain_id(self):
+        r = host.handle({"cmd": "match", "domain": "https://example.com"}, self.store)
+        cid = r["credentials"][0]["id"]
+        other = host.handle({"cmd": "get_credential", "domain": "https://evil.com", "id": cid},
+                            self.store)
+        self.assertFalse(other["ok"])
+
+    def test_http_page_rejected_by_host(self):
+        r = host.handle({"cmd": "match", "domain": "http://example.com"}, self.store)
+        self.assertFalse(r["ok"])
+
+    def test_oversized_and_malformed_frame_rejected(self):
+        huge = struct.pack("<I", host.MAX_MESSAGE_BYTES + 1) + b"{}"
+        with self.assertRaises(host.FramingError):
+            host.read_message(io.BytesIO(huge))
+        bad_json = struct.pack("<I", 3) + b"{no"
+        with self.assertRaises(host.FramingError):
+            host.read_message(io.BytesIO(bad_json))
 
     def test_match_with_no_aliases_arg_returns_empty_alias_list(self):
         r = host.handle({"cmd": "match", "domain": "example.com"}, self.store)

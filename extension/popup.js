@@ -2,13 +2,19 @@ const statusEl = document.getElementById("status");
 const listEl = document.getElementById("list");
 const subEl = document.getElementById("subcount");
 
-function activeDomain() {
+function queryActiveTab() {
   return new Promise((resolve) => {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs && tabs[0];
+      if (!tab || typeof tab.id !== "number") return resolve(null);
       try {
-        resolve(tabs[0] ? new URL(tabs[0].url).hostname : "");
+        const u = new URL(tab.url || "");
+        if (u.protocol !== "https:" || !u.hostname) {
+          return resolve({ id: tab.id, origin: null, host: "" });
+        }
+        resolve({ id: tab.id, origin: u.origin, host: u.hostname });
       } catch (_) {
-        resolve("");
+        resolve({ id: tab.id, origin: null, host: "" });
       }
     });
   });
@@ -16,44 +22,57 @@ function activeDomain() {
 
 function send(msg) {
   return new Promise((resolve) =>
-    chrome.runtime.sendMessage(msg, (r) => resolve(r || { ok: false, error: "no response" })));
+    chrome.runtime.sendMessage(msg, (r) => resolve(r || { ok: false, error: "no response" }))
+  );
 }
 
-function activeTabId() {
-  return new Promise((resolve) =>
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => resolve(tabs[0] && tabs[0].id)));
+async function fillPinnedTab(tabId, expectedOrigin, credId) {
+  const resp = await send({
+    cmd: "get_credential",
+    tabId,
+    expectedOrigin,
+    id: credId,
+  });
+  if (!resp || !resp.ok || !resp.credential) return false;
+  chrome.tabs.sendMessage(
+    tabId,
+    { cmd: "fill", origin: expectedOrigin, credential: resp.credential },
+    { frameId: 0 }
+  );
+  return true;
 }
 
-// Frame 0 only; the content script owns field detection.
-async function fillOnPage(cred) {
-  const tabId = await activeTabId();
-  if (tabId != null) chrome.tabs.sendMessage(tabId, { cmd: "fill", credential: cred }, { frameId: 0 });
+async function copyFreshCode(tabId, expectedOrigin, credId) {
+  const fresh = await send({ cmd: "totp", tabId, expectedOrigin, id: credId });
+  if (!fresh || !fresh.ok || !fresh.totp || !fresh.totp.code) {
+    return false;
+  }
+  const code = fresh.totp.code;
+  await navigator.clipboard.writeText(code);
+  // Best-effort clear while popup remains open.
+  setTimeout(async () => {
+    try {
+      const cur = await navigator.clipboard.readText();
+      if (cur === code) await navigator.clipboard.writeText("");
+    } catch (_) {
+      // Clipboard read may be unavailable after popup loses focus.
+    }
+  }, 30_000);
+  return true;
 }
 
-async function copyCode(cred) {
-  const fresh = await send({ cmd: "totp", domain: await activeDomain(), username: cred.username });
-  if (fresh.ok) cred.totp = fresh.totp;
-  await navigator.clipboard.writeText(cred.totp.code);
-}
-
-const tickers = [];
-setInterval(() => tickers.forEach((paint) => paint()), 1000);
-
-function codeChip(cred) {
-  const el = document.createElement("div");
+function codeButton(tabId, expectedOrigin, cred) {
+  const el = document.createElement("button");
+  el.type = "button";
   el.className = "code";
-  el.title = "Copy verification code";
-  let copied = 0;
-  const paint = () => {
-    if (Date.now() < copied) return;
-    const left = Math.max(0, Math.round(cred.totp.expires - Date.now() / 1000));
-    el.textContent = `${cred.totp.code} ${left}s`;
-  };
-  paint();
-  tickers.push(paint);
+  el.title = "Copy fresh verification code";
+  el.textContent = "Copy 2FA";
   el.addEventListener("click", (e) => {
     e.stopPropagation();
-    copyCode(cred).then(() => { copied = Date.now() + 1500; el.textContent = "Copied"; });
+    copyFreshCode(tabId, expectedOrigin, cred.id).then((ok) => {
+      el.textContent = ok ? "Copied" : "Failed";
+      setTimeout(() => { el.textContent = "Copy 2FA"; }, 1500);
+    });
   });
   return el;
 }
@@ -63,39 +82,69 @@ function avatarText(c) {
   return s.charAt(0) || "?";
 }
 
+function setError(message) {
+  const error = document.createElement("span");
+  error.className = "err";
+  error.textContent = message;
+  statusEl.replaceChildren(error);
+}
+
 async function main() {
   const ping = await send({ cmd: "ping" });
   if (!ping.ok) {
     subEl.textContent = "Not connected";
-    const error = document.createElement("span");
-    error.className = "err";
-    error.textContent = ping.error || "Unable to contact the host.";
-    statusEl.replaceChildren(error);
+    setError(ping.error || "Unable to contact the host.");
     return;
   }
-  const domain = await activeDomain();
-  const resp = await send({ cmd: "match", domain });
-  const creds = resp.ok ? resp.credentials : [];
 
   subEl.textContent = `${ping.count.toLocaleString()} saved logins`;
-  const n = creds.length;
-  statusEl.textContent = domain
-    ? `${n} ${n === 1 ? "login" : "logins"} for ${domain}`
-    : `${ping.count} saved | open a site to autofill`;
+  const tab = await queryActiveTab();
+  if (!tab || !tab.origin) {
+    statusEl.textContent = "Autofill is only available on HTTPS pages.";
+    listEl.replaceChildren();
+    return;
+  }
 
-  listEl.innerHTML = "";
+  const resp = await send({ cmd: "match", tabId: tab.id, expectedOrigin: tab.origin });
+  if (!resp.ok) {
+    setError(resp.error || "Unable to query credentials.");
+    return;
+  }
+  const creds = resp.credentials || [];
+  const n = creds.length;
+  statusEl.textContent = `${n} ${n === 1 ? "login" : "logins"} for ${tab.host}`;
+
+  listEl.replaceChildren();
   for (const c of creds) {
     const div = document.createElement("div");
     div.className = "cred";
-    div.innerHTML =
-      `<div class="avatar"></div>` +
-      `<div class="meta"><div class="u"></div><div class="d"></div></div>` +
-      `<div class="fill">Fill -></div>`;
-    div.querySelector(".avatar").textContent = avatarText(c);
-    div.querySelector(".u").textContent = c.username || "(no username)";
-    div.querySelector(".d").textContent = c.title || c.domain;
-    if (c.totp) div.insertBefore(codeChip(c), div.querySelector(".fill"));
-    div.addEventListener("click", () => { fillOnPage(c); window.close(); });
+
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    avatar.textContent = avatarText(c);
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const u = document.createElement("div");
+    u.className = "u";
+    u.textContent = c.username || "(no username)";
+    const d = document.createElement("div");
+    d.className = "d";
+    d.textContent = c.title || c.domain;
+    meta.append(u, d);
+
+    const fill = document.createElement("div");
+    fill.className = "fill";
+    fill.textContent = "Fill ->";
+
+    div.append(avatar, meta);
+    if (c.has_totp) div.append(codeButton(tab.id, tab.origin, c));
+    div.append(fill);
+
+    div.addEventListener("click", async () => {
+      await fillPinnedTab(tab.id, tab.origin, c.id);
+      window.close();
+    });
     listEl.appendChild(div);
   }
 }

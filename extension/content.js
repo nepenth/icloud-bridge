@@ -1,13 +1,19 @@
 (function () {
   "use strict";
 
+  // Refuse non-HTTPS pages and subframes to prevent HTTP MITM and hidden-iframe harvesting.
+  if (!window.isSecureContext || location.protocol !== "https:" || window !== window.top) {
+    return;
+  }
+
   const PASSWORD_SEL = 'input[type="password"]';
-  // Username-ish inputs. Excludes password (handled separately) and obvious non-login types.
   const USERNAME_SEL =
     'input[type="text"], input[type="email"], input[type="tel"], input[type="username"], input:not([type])';
   const OTP_SEL = 'input[type="text"], input[type="tel"], input[type="number"], input:not([type])';
   const SEGMENT_SEL = 'input[maxlength="1"]';
   const FIELD_SEL = `${PASSWORD_SEL}, ${USERNAME_SEL}, input[type="number"]`;
+  const MAX_SHADOW_ROOTS = 64;
+  const CACHE_TTL_MS = 60_000;
 
   function visible(el) {
     if (!el || el.disabled || el.readOnly) return false;
@@ -16,6 +22,20 @@
     }
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
+  }
+
+  function hasTrustedGesture(event) {
+    if (!event || !event.isTrusted) return false;
+    if (navigator.userActivation && !navigator.userActivation.isActive) return false;
+    return true;
+  }
+
+  function hasTrustedFocusOrGesture(event) {
+    if (!event || !event.isTrusted) return false;
+    if (navigator.userActivation && navigator.userActivation.isActive) return true;
+    // Allow trusted keyboard Tab focus (which sets relatedTarget) while still blocking
+    // page-load autofocus and programmatic input.focus() (relatedTarget === null).
+    return event.type === "focus" && event.relatedTarget !== null;
   }
 
   const observedRoots = new WeakSet();
@@ -28,11 +48,18 @@
   function deepQueryAll(selector, root) {
     root = root || document;
     const out = [];
+    let shadowCount = 0;
     const walk = (node) => {
       node.querySelectorAll(selector).forEach((el) => out.push(el));
-      node.querySelectorAll("*").forEach((el) => {
-        if (el.shadowRoot) { observeRoot(el.shadowRoot); walk(el.shadowRoot); }
-      });
+      if (shadowCount >= MAX_SHADOW_ROOTS) return;
+      const all = node.querySelectorAll("*");
+      for (const el of all) {
+        if (el.shadowRoot && el !== menuHost) {
+          if (++shadowCount > MAX_SHADOW_ROOTS) return;
+          observeRoot(el.shadowRoot);
+          walk(el.shadowRoot);
+        }
+      }
     };
     walk(root);
     return out;
@@ -43,8 +70,9 @@
   }
 
   function looksLikeUsername(el) {
-    const hay = `${el.name} ${el.id} ${el.autocomplete} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""
-      }`.toLowerCase();
+    const hay = `${el.name} ${el.id} ${el.autocomplete} ${el.placeholder || ""} ${
+      el.getAttribute("aria-label") || ""
+    }`.toLowerCase();
     return /user|email|e-mail|login|account|identif|phone|tel\b/.test(hay)
       || el.type === "email" || el.type === "username";
   }
@@ -92,7 +120,6 @@
     return namedLikeOtp(el) || !!segmentGroup(el);
   }
 
-  // Sites do render the password box as type="text" with the real one hidden (LinkedIn).
   function looksLikePassword(el) {
     if (el.type === "password") return true;
     if (!OTP_TYPES.has(el.type)) return false;
@@ -101,7 +128,6 @@
       && !/passwordless|passwordhint|forgotpassword|resetpassword/.test(words);
   }
 
-  // A page can carry several copies of the same sign-in form
   function within(el, selector) {
     const scoped = el && el.form ? deepQueryAll(selector, el.form).filter(visible) : [];
     return scoped.length ? scoped : deepQueryAll(selector).filter(visible);
@@ -113,8 +139,6 @@
 
   function findUsernameField(pwField) {
     const all = within(pwField, USERNAME_SEL).filter((el) => !looksLikePassword(el));
-    // Prefer a field that precedes the password field in document order. Across shadow-root
-    // boundaries compareDocumentPosition can't establish order, so fall back to any candidate.
     const before = all
       .filter((inp) => pwField.compareDocumentPosition(inp) & Node.DOCUMENT_POSITION_PRECEDING)
       .reverse();
@@ -132,35 +156,47 @@
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  function fill(cred, anchor) {
+  function applySecret(secretCred, anchor) {
+    if (!secretCred) return;
     const pw = passwordField(anchor);
     let userField = null;
     if (anchor && !looksLikePassword(anchor)) userField = anchor;
     else if (pw) userField = findUsernameField(pw);
-    // Mark these as programmatically filled so the 'input' they emit doesn't re-open the menu.
-    if (userField && cred.username) { userField.__applepwFilled = true; setValue(userField, cred.username); }
-    if (pw && cred.password) { pw.__applepwFilled = true; setValue(pw, cred.password); }
-    if (cred.totp) {
+
+    if (userField && secretCred.username) {
+      userField.__applepwFilled = true;
+      setValue(userField, secretCred.username);
+    }
+    if (pw && secretCred.password) {
+      pw.__applepwFilled = true;
+      setValue(pw, secretCred.password);
+    }
+    if (secretCred.has_totp && secretCred.id) {
       const otp = within(anchor || pw, OTP_SEL).find(isOtpField);
-      if (otp) fillCode(cred, otp);
+      if (otp) fillCode(secretCred.id, otp);
     }
   }
 
-  function currentCode(cred) {
-    if (!cred.totp) return Promise.resolve("");
-    if (Date.now() / 1000 < cred.totp.expires - 1) return Promise.resolve(cred.totp.code);
-    return send({ cmd: "totp", domain: location.hostname, username: cred.username }).then((r) => {
-      if (r && r.ok && r.totp) cred.totp = r.totp;
-      return cred.totp.code;
+  function fillOnDemand(metaCred, anchor) {
+    if (!metaCred || !metaCred.id) return;
+    send({ cmd: "get_credential", id: metaCred.id }).then((resp) => {
+      if (resp && resp.ok && resp.credential) {
+        applySecret(resp.credential, anchor);
+      }
     });
   }
 
-  function fillCode(cred, anchor) {
-    return currentCode(cred).then((code) => {
+  function fillCode(credId, anchor) {
+    if (!credId) return Promise.resolve();
+    return send({ cmd: "totp", id: credId }).then((resp) => {
+      const code = resp && resp.ok && resp.totp ? resp.totp.code : "";
       if (!code) return;
       const group = segmentGroup(anchor);
       if (group && code.length >= group.length) {
-        group.forEach((el, i) => { el.__applepwFilled = true; setValue(el, code[i]); });
+        group.forEach((el, i) => {
+          el.__applepwFilled = true;
+          setValue(el, code[i]);
+        });
         group[group.length - 1].focus();
         return;
       }
@@ -169,16 +205,16 @@
     });
   }
 
-  // Hide My Email aliases carry no password - always fill the username/email field, never
-  // the password field, even when that's the anchor that was clicked/focused.
   function fillAlias(alias, anchor) {
     const pw = passwordField(anchor);
-    const userField = anchor && !looksLikePassword(anchor) ? anchor : (pw ? findUsernameField(pw) : null);
-    if (userField) { userField.__applepwFilled = true; setValue(userField, alias.address); }
+    const userField = anchor && !looksLikePassword(anchor)
+      ? anchor : (pw ? findUsernameField(pw) : null);
+    if (userField) {
+      userField.__applepwFilled = true;
+      setValue(userField, alias.address);
+    }
   }
 
-  // Unix epoch seconds (0 = unknown). Render as a coarse "N days/months/years ago" string;
-  // "" when unknown so the line is omitted.
   function relTime(when) {
     if (!when) return "";
     const days = Math.floor(Date.now() / 1000 / 86400 - when / 86400);
@@ -191,137 +227,232 @@
     return `${years} year${years === 1 ? "" : "s"} ago`;
   }
 
-  let tickers = [];
-  let ticker = null;
+  // Closed Shadow DOM host: completely opaque to page scripts, CSS, and synthetic DOM events.
+  let menuHost = null;
+  let menuHostObserver = null;
+  let menuExpectedPos = null;
+  let menuTampered = false;
 
   function removeMenu() {
-    if (ticker) { clearInterval(ticker); ticker = null; }
-    tickers = [];
-    const m = document.getElementById("__applepw_menu");
-    if (m) m.remove();
+    if (menuHostObserver) {
+      menuHostObserver.disconnect();
+      menuHostObserver = null;
+    }
+    if (menuHost) {
+      menuHost.remove();
+      menuHost = null;
+    }
+    menuExpectedPos = null;
+    menuTampered = false;
   }
 
-  function refreshCode(cred) {
-    if (cred.__refreshing) return;
-    cred.__refreshing = true;
-    send({ cmd: "totp", domain: location.hostname, username: cred.username }).then((r) => {
-      cred.__refreshing = false;
-      if (r && r.ok && r.totp) cred.totp = r.totp;
-    });
-  }
-
-  function codeLine(cred, style) {
-    const el = document.createElement("div");
-    Object.assign(el.style, style);
-    const paint = () => {
-      const left = Math.max(0, Math.round(cred.totp.expires - Date.now() / 1000));
-      el.textContent = `${cred.totp.code}  ${left}s`;
-      if (!left) refreshCode(cred);
-    };
-    paint();
-    tickers.push(paint);
-    return el;
-  }
-
-  function subLine(text) {
-    const el = document.createElement("div");
-    el.textContent = text;
-    Object.assign(el.style, { fontSize: "11px", color: "#888" });
-    return el;
-  }
-
-  function menuRow(onPick) {
-    const row = document.createElement("div");
-    Object.assign(row.style, { padding: "8px 10px", cursor: "pointer", textAlign: "left" });
-    row.addEventListener("mouseenter", () => (row.style.background = "#f1f5ff"));
-    row.addEventListener("mouseleave", () => (row.style.background = "#fff"));
-    row.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      onPick();
-      removeMenu();
-    });
-    return row;
+  function isMenuHostUntampered(host) {
+    if (!host || !host.isConnected || menuTampered || !menuExpectedPos) return false;
+    const cs = window.getComputedStyle(host);
+    if (cs.opacity !== "1" || cs.transform !== "none" || cs.filter !== "none"
+        || cs.visibility !== "visible" || cs.display === "none"
+        || cs.pointerEvents === "none" || cs.clipPath !== "none") {
+      return false;
+    }
+    const r = host.getBoundingClientRect();
+    if (Math.abs(r.top - menuExpectedPos.top) > 4 || Math.abs(r.left - menuExpectedPos.left) > 4) {
+      return false;
+    }
+    return true;
   }
 
   function showMenu(anchor, creds, aliases, codes) {
     removeMenu();
     aliases = aliases || [];
     if (!creds.length && !aliases.length) return;
+
     const rect = anchor.getBoundingClientRect();
+    const expectedTop = Math.max(0, Math.round(rect.bottom + 2));
+    const expectedLeft = Math.max(0, Math.round(rect.left));
+    menuExpectedPos = { top: expectedTop, left: expectedLeft };
+    menuTampered = false;
+
+    const host = document.createElement("div");
+    const pinnedCss =
+      `all: initial !important; position: fixed !important; z-index: 2147483647 !important; ` +
+      `opacity: 1 !important; transform: none !important; filter: none !important; ` +
+      `visibility: visible !important; pointer-events: auto !important; clip-path: none !important; ` +
+      `top: ${expectedTop}px !important; left: ${expectedLeft}px !important;`;
+    host.style.cssText = pinnedCss;
+
+    const shadow = host.attachShadow({ mode: "closed" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      .menu {
+        min-width: ${Math.max(Math.round(rect.width), 240)}px;
+        max-width: 360px;
+        max-height: ${Math.max(160, Math.round(window.innerHeight - rect.bottom - 12))}px;
+        overflow-y: auto;
+        background: #fff;
+        color: #111;
+        text-align: left;
+        border: 1px solid #c7c7c7;
+        border-radius: 8px;
+        box-shadow: 0 6px 24px rgba(0, 0, 0, 0.22);
+        font: 13px -apple-system, system-ui, sans-serif;
+      }
+      .hdr {
+        padding: 6px 10px;
+        color: #555;
+        font-size: 11px;
+        border-bottom: 1px solid #eee;
+        user-select: none;
+      }
+      .hdr.sep {
+        border-top: 1px solid #eee;
+      }
+      .row {
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        border: 0;
+        background: #fff;
+        color: #111;
+        padding: 8px 10px;
+        cursor: pointer;
+        text-align: left;
+        font: inherit;
+      }
+      .row:hover, .row:focus {
+        background: #f1f5ff;
+        outline: none;
+      }
+      .site {
+        font-size: 11px;
+        color: #777;
+      }
+      .sub {
+        font-size: 11px;
+        color: #777;
+        margin-top: 2px;
+      }
+      .badge {
+        font-size: 11px;
+        color: #0071e3;
+        margin-top: 2px;
+      }
+    `;
+    shadow.appendChild(style);
+
     const menu = document.createElement("div");
-    menu.id = "__applepw_menu";
-    Object.assign(menu.style, {
-      position: "fixed", zIndex: 2147483647,
-      top: `${rect.bottom + 2}px`, left: `${rect.left}px`,
-      minWidth: `${Math.max(rect.width, 220)}px`,
-      maxHeight: `${Math.max(160, window.innerHeight - rect.bottom - 12)}px`,
-      overflowY: "auto",
-      background: "#fff", color: "#111", textAlign: "left",
-      border: "1px solid #c7c7c7", borderRadius: "8px",
-      boxShadow: "0 6px 24px rgba(0,0,0,.18)", font: "13px -apple-system,system-ui,sans-serif",
-    });
-    function sectionHeader(text, extraStyle) {
+    menu.className = "menu";
+
+    function addHeader(text, sep) {
       const el = document.createElement("div");
+      el.className = sep ? "hdr sep" : "hdr";
       el.textContent = text;
-      Object.assign(el.style, { padding: "6px 10px", color: "#666", fontSize: "11px" }, extraStyle);
       menu.appendChild(el);
     }
 
-    if (creds.length) {
-      sectionHeader(codes ? "Verification code" : "iCloud Passwords",
-                    { borderBottom: "1px solid #eee" });
+    function addRow(onPick) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "row";
+      row.addEventListener("pointerdown", (e) => {
+        if (!hasTrustedGesture(e) || !isMenuHostUntampered(host)) {
+          removeMenu();
+          return;
+        }
+        e.preventDefault();
+        removeMenu();
+        onPick();
+      });
+      row.addEventListener("keydown", (e) => {
+        if ((e.key === "Enter" || e.key === " ") && hasTrustedGesture(e)
+            && isMenuHostUntampered(host)) {
+          e.preventDefault();
+          removeMenu();
+          onPick();
+        }
+      });
+      return row;
     }
+
+    if (creds.length) {
+      addHeader(
+        codes
+          ? `Verification code · ${location.hostname}`
+          : `iCloud Passwords · ${location.hostname}`,
+        false
+      );
+    }
+
     for (const cred of creds) {
-      const row = menuRow(() => (codes ? fillCode(cred, anchor) : fill(cred, anchor)));
-      if (codes) {
-        row.appendChild(codeLine(cred, {
-          fontSize: "17px", letterSpacing: ".12em", fontVariantNumeric: "tabular-nums",
-        }));
-      }
+      const row = addRow(() => (codes ? fillCode(cred.id, anchor) : fillOnDemand(cred, anchor)));
       const website = cred.domain || cred.title || "";
       const name = document.createElement("div");
       if (cred.username && website) {
         const user = document.createElement("span");
         user.textContent = cred.username;
         const site = document.createElement("span");
+        site.className = "site";
         site.textContent = ` (${website})`;
-        Object.assign(site.style, { fontSize: "11px", color: "#999" });
         name.appendChild(user);
         name.appendChild(site);
       } else {
         name.textContent = cred.username || website || "(no title)";
       }
       row.appendChild(name);
+
       if (codes) {
+        const hint = document.createElement("div");
+        hint.className = "badge";
+        hint.textContent = "Click to fill fresh 2FA code";
+        row.appendChild(hint);
         menu.appendChild(row);
         continue;
       }
-      if (cred.totp) {
-        row.appendChild(codeLine(cred, { fontSize: "11px", color: "#0071e3" }));
+
+      if (cred.has_totp) {
+        const badge = document.createElement("div");
+        badge.className = "badge";
+        badge.textContent = "Includes verification code";
+        row.appendChild(badge);
       }
-      // last_used is a real use time; mdat is only the record's write time.
       const rel = relTime(cred.last_used || cred.mdat);
-      if (rel) row.appendChild(subLine(`Last used ${rel}`));
+      if (rel) {
+        const sub = document.createElement("div");
+        sub.className = "sub";
+        sub.textContent = `Last used ${rel}`;
+        row.appendChild(sub);
+      }
       menu.appendChild(row);
     }
 
     if (aliases.length) {
-      sectionHeader("Hide My Email", { borderTop: creds.length ? "1px solid #eee" : "" });
+      addHeader("Hide My Email", creds.length > 0);
       for (const alias of aliases) {
-        const row = menuRow(() => fillAlias(alias, anchor));
+        const row = addRow(() => fillAlias(alias, anchor));
         const name = document.createElement("div");
         name.textContent = alias.address;
         row.appendChild(name);
-        if (alias.label) row.appendChild(subLine(alias.label));
+        if (alias.label) {
+          const sub = document.createElement("div");
+          sub.className = "sub";
+          sub.textContent = alias.label;
+          row.appendChild(sub);
+        }
         menu.appendChild(row);
       }
     }
-    document.body.appendChild(menu);
-    if (tickers.length) ticker = setInterval(() => tickers.forEach((paint) => paint()), 1000);
+
+    shadow.appendChild(menu);
+    (document.body || document.documentElement).appendChild(host);
+    menuHost = host;
+    // Detect page-script attempts to restyle or reposition the host element (clickjacking).
+    menuHostObserver = new MutationObserver(() => {
+      menuTampered = true;
+      removeMenu();
+    });
+    menuHostObserver.observe(host, { attributes: true });
   }
 
-  // A username field's typed value narrows the list; a password field (or empty value)
-  // never filters.
   function fieldQuery(field) {
     if (!field || field.type === "password") return "";
     return (field.value || "").trim().toLowerCase();
@@ -333,7 +464,8 @@
     return creds.filter(
       (c) =>
         (c.username || "").toLowerCase().includes(q) ||
-        (c.title || c.domain || "").toLowerCase().includes(q));
+        (c.title || c.domain || "").toLowerCase().includes(q)
+    );
   }
 
   function filterAliases(aliases, field) {
@@ -342,7 +474,8 @@
     return aliases.filter(
       (a) =>
         (a.address || "").toLowerCase().includes(q) ||
-        (a.label || "").toLowerCase().includes(q));
+        (a.label || "").toLowerCase().includes(q)
+    );
   }
 
   const EMPTY_MATCHES = { credentials: [], aliases: [] };
@@ -354,13 +487,17 @@
     });
   }
 
+  // Metadata-only cache (never holds passwords or TOTP codes), bounded by TTL.
   let cache = null;
+  let cacheAt = 0;
+
   function getMatches() {
-    if (cache) return Promise.resolve(cache);
-    return send({ cmd: "match", domain: location.hostname }).then((resp) => {
+    if (cache && Date.now() - cacheAt < CACHE_TTL_MS) return Promise.resolve(cache);
+    return send({ cmd: "match" }).then((resp) => {
       cache = resp && resp.ok
         ? { credentials: resp.credentials || [], aliases: resp.aliases || [] }
         : EMPTY_MATCHES;
+      cacheAt = Date.now();
       return cache;
     });
   }
@@ -368,15 +505,23 @@
   function attach(field) {
     if (field.__applepw) return;
     field.__applepw = true;
-    const open = () => getMatches().then(({ credentials, aliases }) => {
-      if (isOtpField(field)) return showMenu(field, credentials.filter((c) => c.totp), [], true);
-      showMenu(field, filterCreds(credentials, field), filterAliases(aliases, field));
-    });
+    const open = (e) => {
+      if (!hasTrustedFocusOrGesture(e)) return;
+      getMatches().then(({ credentials, aliases }) => {
+        if (isOtpField(field)) {
+          return showMenu(field, credentials.filter((c) => c.has_totp), [], true);
+        }
+        showMenu(field, filterCreds(credentials, field), filterAliases(aliases, field), false);
+      });
+    };
     field.addEventListener("focus", open);
     field.addEventListener("click", open);
-    field.addEventListener("input", () => {
-      if (field.__applepwFilled) { field.__applepwFilled = false; return; }
-      open();
+    field.addEventListener("input", (e) => {
+      if (field.__applepwFilled) {
+        field.__applepwFilled = false;
+        return;
+      }
+      open(e);
     });
   }
 
@@ -390,32 +535,49 @@
     });
   }
 
-  // deepQueryAll walks the whole tree (incl. shadow roots), so coalesce the many mutations a
-  // page emits into one scan per frame instead of scanning per record.
-  let scanScheduled = false;
+  let scanTimer = null;
   function scheduleScan() {
-    if (scanScheduled) return;
-    scanScheduled = true;
-    requestAnimationFrame(() => { scanScheduled = false; scan(); });
+    if (scanTimer !== null) return;
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      requestAnimationFrame(scan);
+    }, 100);
   }
 
   const observer = new MutationObserver(scheduleScan);
 
-  document.addEventListener("click", (e) => {
-    // composedPath crosses shadow boundaries; e.target is retargeted to the shadow host, which
-    // would make clicks on shadow-DOM fields (Reddit) look like outside-clicks and close the menu.
+  document.addEventListener("pointerdown", (e) => {
     const path = e.composedPath ? e.composedPath() : [e.target];
     for (const t of path) {
-      if (t && t.id === "__applepw_menu") return;
+      if (t && t === menuHost) return;
       if (t && t.__applepw) return;
     }
     removeMenu();
   });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") removeMenu();
+  });
+
+  window.addEventListener("pagehide", () => {
+    removeMenu();
+    observer.disconnect();
+    cache = null;
+    cacheAt = 0;
+  });
+
   chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
-    if (msg && msg.cmd === "fill") {
+    if (msg && msg.cmd === "fill" && msg.credential) {
+      if (location.protocol !== "https:" || window !== window.top) {
+        respond({ ok: false, error: "insecure context" });
+        return false;
+      }
+      if (msg.origin !== location.origin) {
+        respond({ ok: false, error: "origin mismatch" });
+        return false;
+      }
       removeMenu();
-      fill(msg.credential, null);
+      applySecret(msg.credential, null);
       respond({ ok: true });
     }
     return false;

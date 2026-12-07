@@ -3,26 +3,38 @@ protocol on stdin/stdout (4-byte LE length prefix + UTF-8 JSON) and answers doma
 the decrypted vault, read-only.
 
 Protocol (JSON):
-  -> {"cmd":"ping"}                              <- {"ok":true,"count":N}
-  -> {"cmd":"match","domain":"login.example.com"} <- {"ok":true,"credentials":[{...}]}
-  -> {"cmd":"totp","domain":...,"username":...}   <- {"ok":true,"totp":{"code":...}}
+  -> {"cmd":"ping"}                                         <- {"ok":true,"count":N}
+  -> {"cmd":"match","domain":"https://login.example.com"}   <- {"ok":true,"credentials":[{metadata}], "aliases":[...]}
+  -> {"cmd":"get_credential","domain":...,"id":...}         <- {"ok":true,"credential":{"id",...,"username","password"}}
+  -> {"cmd":"totp","domain":...,"id":...}                   <- {"ok":true,"totp":{"code",...}}
 
-A credential's one-time-code secret never crosses this protocol: `match` carries the code
-generated at request time, and `totp` re-generates it when the browser's copy has rolled over.
+Least-privilege wire design:
+- `match` returns picker metadata only (never `password`, never `notes`, never live `totp` codes).
+- `get_credential` returns `username` and `password` for a single matched credential on demand
+  (never `notes`).
+- `totp` generates a fresh RFC 6238 code on demand; the TOTP secret never leaves this process.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import datetime
+import hashlib
+import ipaddress
 import json
+import os
 import plistlib
 import re
+import resource
 import struct
 import sys
+from urllib.parse import urlsplit
 
 from .. import paths
 from .. import totp as totp_codes
+
+# Native messaging hard frame cap (Chrome's own limit is 1 MiB from host, 4 GiB max framing).
+MAX_MESSAGE_BYTES = 1024 * 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,17 +54,94 @@ class Credential:
         return self.last_used or self.mdat
 
     def public_dict(self) -> dict:
+        """Full serialized form for the local encrypted vault (NOT sent over native messaging)."""
         return {"domain": self.domain, "username": self.username,
                 "password": self.password, "title": self.title, "mdat": self.mdat,
                 "notes": self.notes, "last_used": self.last_used, "totp": self.totp,
                 "group": self.group}
 
+    def picker_dict(self, cred_id: str) -> dict:
+        """Metadata-only view for the extension picker: no password, no notes, no live TOTP."""
+        return {
+            "id": cred_id,
+            "domain": _display_host(self.domain),
+            "username": self.username,
+            "title": self.title,
+            "mdat": self.mdat,
+            "last_used": self.last_used,
+            "has_totp": bool(self.totp),
+            "group": self.group,
+        }
+
+    def secret_dict(self, cred_id: str) -> dict:
+        """On-demand fill payload for a single selected login (never includes `notes`)."""
+        return {
+            "id": cred_id,
+            "domain": _display_host(self.domain),
+            "username": self.username,
+            "password": self.password,
+            "has_totp": bool(self.totp),
+        }
+
     def wire_dict(self) -> dict:
-        """The extension's view: the `totp` URI is replaced by a code generated now."""
-        return {**self.public_dict(), "totp": totp_codes.generate(self.totp) or None}
+        """Legacy helper: replaces `totp` URI with a generated code and omits `notes`."""
+        return {
+            "domain": _display_host(self.domain),
+            "username": self.username,
+            "password": self.password,
+            "title": self.title,
+            "mdat": self.mdat,
+            "last_used": self.last_used,
+            "totp": totp_codes.generate(self.totp) or None,
+            "group": self.group,
+        }
 
 
 _APPLE_EPOCH = 978307200  # 2001-01-01 UTC in unix seconds (Apple "absolute time" origin)
+
+# Common multi-part public suffixes and multi-tenant hosting suffixes where sibling subdomains
+# belong to unrelated parties and MUST NEVER share credentials.
+_MULTI_PART_PUBLIC_SUFFIXES = frozenset({
+    # Country-code second-level public suffixes
+    "ac.uk", "co.uk", "gov.uk", "ltd.uk", "me.uk", "net.uk", "nhs.uk", "org.uk", "plc.uk", "sch.uk",
+    "com.au", "edu.au", "gov.au", "id.au", "net.au", "org.au",
+    "co.nz", "govt.nz", "net.nz", "org.nz", "school.nz",
+    "ac.jp", "co.jp", "ed.jp", "go.jp", "gr.jp", "lg.jp", "ne.jp", "or.jp",
+    "com.br", "edu.br", "gov.br", "net.br", "org.br",
+    "com.cn", "edu.cn", "gov.cn", "net.cn", "org.cn",
+    "com.hk", "edu.hk", "gov.hk", "net.hk", "org.hk",
+    "com.tw", "edu.tw", "gov.tw", "net.tw", "org.tw",
+    "com.sg", "edu.sg", "gov.sg", "net.sg", "org.sg",
+    "co.in", "firm.in", "gen.in", "ind.in", "net.in", "org.in", "ac.in", "gov.in",
+    "co.kr", "go.kr", "ne.kr", "or.kr", "re.kr",
+    "co.za", "gov.za", "net.za", "org.za",
+    "com.mx", "gob.mx", "net.mx", "org.mx",
+    "com.ar", "gob.ar", "net.ar", "org.ar",
+    "com.tr", "gen.tr", "gov.tr", "net.tr", "org.tr",
+    "com.ua", "gov.ua", "net.ua", "org.ua",
+    "com.pl", "net.pl", "org.pl", "gov.pl",
+    "co.il", "gov.il", "net.il", "org.il",
+    "co.id", "go.id", "or.id", "web.id",
+    "com.my", "gov.my", "net.my", "org.my",
+    "com.ph", "gov.ph", "net.ph", "org.ph",
+    "com.vn", "gov.vn", "net.vn", "org.vn",
+    "co.th", "go.th", "in.th", "or.th",
+    "eu.org", "us.org", "uk.com", "de.com", "eu.com",
+    # Multi-tenant hosting / SaaS / dynamic DNS suffixes (PSL private section)
+    "github.io", "gitlab.io", "bitbucket.io", "codeberg.page",
+    "pages.dev", "workers.dev", "trycloudflare.com",
+    "vercel.app", "now.sh", "netlify.app", "netlify.com",
+    "herokuapp.com", "herokudns.com", "fly.dev", "onrender.com", "railway.app", "replit.app",
+    "appspot.com", "run.app", "web.app", "firebaseapp.com", "cloudfunctions.net",
+    "amazonaws.com", "s3.amazonaws.com", "cloudfront.net", "amplifyapp.com",
+    "azurewebsites.net", "azurestaticapps.net", "blob.core.windows.net", "cloudapp.azure.com",
+    "okta.com", "oktapreview.com", "okta-emea.com", "auth0.com", "onelogin.com",
+    "myshopify.com", "shopifypreview.com", "squarespace.com", "wixsite.com", "webflow.io",
+    "blogspot.com", "wordpress.com", "tumblr.com", "substack.com", "medium.com",
+    "supabase.co", "pythonanywhere.com", "glitch.me", "surge.sh", "deno.dev",
+    "ngrok.io", "ngrok-free.app", "ddns.net", "duckdns.org", "no-ip.org", "hopto.org",
+    "ts.net", "home.arpa",
+})
 
 
 def _to_unix(value) -> float:
@@ -67,32 +156,149 @@ def _to_unix(value) -> float:
     return 0.0
 
 
+def _is_ip_host(host: str) -> bool:
+    """True if `host` is an IPv4/IPv6 literal or looks like a bare numeric IP suffix."""
+    if not host:
+        return False
+    h = host.strip("[]")
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        pass
+    # Reject bare numeric fragments like "1", "2.3.4", "10.0" from ever acting as DNS suffixes.
+    labels = h.split(".")
+    return all(part.isdigit() for part in labels if part)
+
+
+def _parse_endpoint(value: str) -> tuple[str, str, int | None]:
+    """Parse a URL or hostname into (scheme, canonical_ascii_host, explicit_port).
+
+    Returns ("", "", None) for empty, malformed, control-char, or userinfo-bearing inputs.
+    """
+    if not isinstance(value, str):
+        return "", "", None
+    raw = value.strip()
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in raw):
+        return "", "", None
+
+    has_scheme = "://" in raw
+    candidate = raw if has_scheme else f"https://{raw}"
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return "", "", None
+
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        return "", "", None
+
+    scheme = parts.scheme.lower() if has_scheme else ""
+    if scheme and scheme not in ("http", "https"):
+        return "", "", None
+
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "", "", None
+
+    # Validate explicit port cleanly (urlsplit raises ValueError on bad ports).
+    try:
+        port = parts.port
+    except ValueError:
+        return "", "", None
+
+    # Canonicalize non-IP hosts via IDNA so Unicode and punycode compare identically.
+    if not _is_ip_host(host):
+        try:
+            host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return "", "", None
+        if not re.fullmatch(r"[a-z0-9.-]+", host) or ".." in host or host.startswith("-"):
+            return "", "", None
+
+    if host.startswith("www.") and len(host) > 4:
+        host = host[4:]
+
+    # Drop default ports so explicit :443 on https matches bare https.
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+
+    return scheme, host, port
+
+
 def _normalize_host(value: str) -> str:
-    """Reduce a URL or host to a bare lowercase hostname (strip scheme/port/path/leading www)."""
-    v = value.strip().lower()
-    if "://" in v:
-        v = v.split("://", 1)[1]
-    v = v.split("/", 1)[0].split("?", 1)[0]
-    v = v.split("@")[-1]          # strip userinfo
-    v = v.split(":", 1)[0]        # strip port
-    if v.startswith("www."):
-        v = v[4:]
-    return v
+    """Reduce a URL or host to a bare canonical lowercase ASCII hostname."""
+    _, host, _ = _parse_endpoint(value)
+    return host
+
+
+def _display_host(value: str) -> str:
+    """Display the canonical host we actually match against, falling back to raw if non-host."""
+    _, host, port = _parse_endpoint(value)
+    if not host:
+        return value
+    return f"{host}:{port}" if port else host
+
+
+def _registrable_domain(host: str) -> str | None:
+    """Return the eTLD+1 registrable domain for `host`, or None if `host` is a bare public
+    suffix, single-label name, or IP address."""
+    if not host or _is_ip_host(host) or "." not in host:
+        return None
+    labels = host.split(".")
+    if any(not lbl for lbl in labels):
+        return None
+    # Check 3-label and 2-label public suffixes (longest match first).
+    for suffix_len in (3, 2):
+        if len(labels) >= suffix_len:
+            suffix = ".".join(labels[-suffix_len:])
+            if suffix in _MULTI_PART_PUBLIC_SUFFIXES:
+                if len(labels) == suffix_len:
+                    return None  # bare public suffix itself (e.g. "github.io", "co.uk")
+                return ".".join(labels[-(suffix_len + 1):])
+    # Standard single-label TLD: need at least 2 labels (e.g. "example.com").
+    if len(labels) < 2:
+        return None
+    return ".".join(labels[-2:])
 
 
 def domains_match(page: str, stored: str) -> bool:
     """True if a stored item's domain should autofill on `page`.
 
-    Matches exact host, and either being a sub-domain of the other (so `example.com` fills on
-    `login.example.com` and vice-versa). Conservative: requires a dotted-boundary suffix so
-    `notexample.com` never matches `example.com`.
+    Security guarantees:
+    - Rejects empty, malformed, or userinfo-bearing URLs (`bank.com@evil.com`).
+    - Never offers an HTTPS-stored credential on an explicit `http://` page.
+    - Enforces explicit non-default port matching when the stored entry specifies a port.
+    - IP addresses only match exact IP (never numeric suffix matching).
+    - Subdomain matching requires both hosts to share the same eTLD+1 registrable domain
+      (respecting multi-part TLDs and multi-tenant hosting suffixes like `github.io`).
     """
-    p, s = _normalize_host(page), _normalize_host(stored)
-    if not p or not s:
+    p_scheme, p_host, p_port = _parse_endpoint(page)
+    s_scheme, s_host, s_port = _parse_endpoint(stored)
+    if not p_host or not s_host:
         return False
-    if p == s:
+    # Never downgrade an explicitly HTTPS-stored credential onto plaintext HTTP.
+    if p_scheme == "http" and s_scheme == "https":
+        return False
+    # Enforce exact port match (default ports :443/:80 are normalized to None):
+    # neither https://bank.com -> https://bank.com:8443 nor vice versa may cross ports.
+    if p_port != s_port:
+        return False
+
+    # IP addresses only ever match exact IP.
+    if _is_ip_host(p_host) or _is_ip_host(s_host):
+        return p_host == s_host
+
+    # Never match a bare single-label TLD or bare public suffix (e.g. "com", "github.io").
+    p_reg = _registrable_domain(p_host)
+    s_reg = _registrable_domain(s_host)
+    if p_reg is None or s_reg is None:
+        return False
+
+    if p_host == s_host:
         return True
-    return p.endswith("." + s) or s.endswith("." + p)
+    if p_reg != s_reg:
+        return False
+    return p_host.endswith("." + s_host) or s_host.endswith("." + p_host)
 
 
 def match_aliases(page_domain: str, aliases: list) -> list:
@@ -130,20 +336,24 @@ _GENERIC_NAME_TOKENS = {
 
 
 def _name_matches_host(page: str, name: str) -> bool:
-    """Fallback for Passwords entries that decrypt as generic items with only a saved label.
+    """Conservative fallback for Passwords entries that decrypt as generic items with only a saved
+    label (no `srvr` host).
 
-    The iOS Passwords app can show a useful account name (for example "Cloudflare") even when
-    the decrypted item has no `srvr` host. Match only whole hostname labels so this stays much
-    narrower than substring matching.
+    Requires the entire normalized label (single alphanumeric token) to equal the page's primary
+    registrable domain label (SLD of eTLD+1) — so `"Cloudflare"` matches `dash.cloudflare.com`,
+    while `"Chase Bank"` does NOT match `bank.com`, and `"Cloudflare"` does NOT match
+    `cloudflare.evil-phisher.com`.
     """
-    labels = {label for label in _normalize_host(page).split(".") if label}
-    if not labels:
+    _, host, _ = _parse_endpoint(page)
+    reg = _registrable_domain(host)
+    if not reg:
         return False
-    tokens = {
-        token for token in re.findall(r"[a-z0-9]+", name.lower())
-        if len(token) >= 4 and token not in _GENERIC_NAME_TOKENS
-    }
-    return bool(labels & tokens)
+    sld = reg.split(".", 1)[0]
+    if len(sld) < 4 or sld in _GENERIC_NAME_TOKENS:
+        return False
+    tokens = [t for t in re.findall(r"[a-z0-9]+", name.lower()) if t not in _GENERIC_NAME_TOKENS]
+    return len(tokens) == 1 and tokens[0] == sld
+
 
 # `agrp` is the access group of the subsystem that wrote an item, and identifies its record type.
 _AGRP_LOGIN = {"com.apple.cfnetwork", "apple"}
@@ -220,8 +430,8 @@ def classify_item(item) -> tuple:
     label = str(item.get("labl") or "")
 
     if agrp.startswith(_AGRP_SIDECAR_PREFIX):
-        payload = classify_payload(raw, label)[1]
-        return "sidecar", payload if isinstance(payload, dict) else {}
+        kind, payload = classify_payload(raw, label)
+        return "sidecar", payload if (kind == "sidecar" and isinstance(payload, dict)) else {}
     if agrp == _AGRP_CARD:
         payload = classify_payload(raw, label)[1]
         return "card", payload if isinstance(payload, dict) else {}
@@ -267,11 +477,19 @@ def decode_payment_cards(items) -> list[dict]:
     return cards
 
 
+def _credential_id(index: int, c: Credential) -> str:
+    """Deterministic opaque identifier for a credential within a store snapshot (no secrets)."""
+    raw = f"{index}\0{c.domain}\0{c.username}\0{c.title}\0{c.group}".encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
 class CredentialStore:
     """In-memory read-only store. The pipeline builds this from decrypted keychain items."""
 
     def __init__(self, credentials=None):
         self._creds: list[Credential] = list(credentials or [])
+        self._ids: list[str] = [_credential_id(i, c) for i, c in enumerate(self._creds)]
+        self._by_id: dict[str, Credential] = dict(zip(self._ids, self._creds))
 
     def __len__(self) -> int:
         return len(self._creds)
@@ -279,26 +497,41 @@ class CredentialStore:
     def all(self) -> list["Credential"]:
         return list(self._creds)
 
-    def match(self, page_domain: str) -> list[Credential]:
+    def match_with_ids(self, page_domain: str) -> list[tuple[str, Credential]]:
         def match_rank(c: Credential) -> int | None:
             if not _is_credential(c.domain, c.title):  # filters an older, unfiltered vault too
                 return None
-            # Never for a page: the label-only fallback below would offer "Home-WiFi" on any
-            # host with a label "home" or "wifi".
+            # Never for a page: Wi-Fi passwords are not web logins.
             if is_wifi_password(c.domain):
                 return None
             if domains_match(page_domain, c.domain):
                 return 0 if _normalize_host(page_domain) == _normalize_host(c.domain) else 1
-            stored = _normalize_host(c.domain)
-            if ("." not in stored) and _name_matches_host(page_domain, c.title or c.domain):
+            stored_raw = (c.domain or "").strip()
+            if ("." not in stored_raw) and _name_matches_host(page_domain, c.title or stored_raw):
                 return 2
             return None
 
-        ranked = [(rank, c) for c in self._creds if (rank := match_rank(c)) is not None]
-        # exact-host matches first, then parent/subdomain, then label-only fallbacks; within a
-        # tier, most-recently-used first, then title for a stable order.
-        ranked.sort(key=lambda rc: (rc[0], -rc[1].recency, rc[1].title, rc[1].username))
-        return [c for _, c in ranked]
+        ranked = [
+            (rank, cid, c)
+            for cid, c in zip(self._ids, self._creds)
+            if (rank := match_rank(c)) is not None
+        ]
+        # exact-host matches first, then same-registrable subdomain, then SLD label fallback;
+        # within a tier, most-recently-used first, then title for a stable order.
+        ranked.sort(key=lambda rc: (rc[0], -rc[2].recency, rc[2].title, rc[2].username))
+        return [(cid, c) for _, cid, c in ranked]
+
+    def match(self, page_domain: str) -> list[Credential]:
+        return [c for _, c in self.match_with_ids(page_domain)]
+
+    def get_matched(self, page_domain: str, cred_id: str) -> Credential | None:
+        """Return the credential with `cred_id` ONLY if it legitimately matches `page_domain`."""
+        if not isinstance(cred_id, str) or not cred_id:
+            return None
+        for cid, c in self.match_with_ids(page_domain):
+            if cid == cred_id:
+                return c
+        return None
 
     @classmethod
     def from_items(cls, items) -> "CredentialStore":
@@ -317,9 +550,15 @@ class CredentialStore:
             username = it.get("acct") or it.get("username") or it.get("user") or ""
             label = str(it.get("labl") or "")
             kind, payload = classify_item(it)
-            # The label names the login the sidecar describes, so trust it over an empty payload.
+            # Only treat a label-prefixed item as a sidecar if its payload actually parsed as a
+            # plist dict (or is empty), never silently forcing arbitrary data to sidecar.
             if label.lower().startswith(_SIDECAR_LABEL_PREFIX):
-                kind, payload = "sidecar", payload if isinstance(payload, dict) else {}
+                if isinstance(payload, dict):
+                    kind = "sidecar"
+                elif not payload:
+                    kind, payload = "sidecar", {}
+                else:
+                    continue
 
             key = (str(domain).lower(), str(username).lower())
             if kind == "sidecar":
@@ -352,6 +591,10 @@ class CredentialStore:
         return cls(creds)
 
 
+class FramingError(ValueError):
+    """Malformed or oversized native-messaging frame."""
+
+
 # native-messaging framing
 def read_message(stream=None) -> dict | None:
     stream = stream or sys.stdin.buffer
@@ -359,10 +602,18 @@ def read_message(stream=None) -> dict | None:
     if len(raw_len) < 4:
         return None
     (length,) = struct.unpack("<I", raw_len)
+    if length == 0 or length > MAX_MESSAGE_BYTES:
+        raise FramingError(f"invalid message length: {length}")
     data = stream.read(length)
     if len(data) < length:
         return None
-    return json.loads(data.decode("utf-8"))
+    try:
+        msg = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise FramingError("invalid JSON message") from e
+    if not isinstance(msg, dict):
+        raise FramingError("message must be a JSON object")
+    return msg
 
 
 def write_message(message: dict, stream=None) -> None:
@@ -373,34 +624,78 @@ def write_message(message: dict, stream=None) -> None:
     stream.flush()
 
 
+def _valid_page_domain(domain) -> bool:
+    """Require a non-empty string with a valid HTTPS (or bare-host for legacy callers) target."""
+    if not isinstance(domain, str) or not domain.strip():
+        return False
+    scheme, host, _ = _parse_endpoint(domain)
+    if not host:
+        return False
+    if scheme == "http":
+        return False
+    return True
+
+
 def handle(request: dict, store: CredentialStore, aliases: list | None = None) -> dict:
+    if not isinstance(request, dict):
+        return {"ok": False, "error": "invalid request"}
     cmd = request.get("cmd")
     if cmd == "ping":
         return {"ok": True, "count": len(store)}
     if cmd == "match":
         domain = request.get("domain", "")
-        if not domain:
-            return {"ok": False, "error": "missing domain"}
-        matched = match_aliases(domain, aliases or [])
-        return {"ok": True, "credentials": [c.wire_dict() for c in store.match(domain)],
-                "aliases": [a.public_dict() for a in matched]}
+        if not _valid_page_domain(domain):
+            return {"ok": False, "error": "invalid or missing domain"}
+        matched_creds = store.match_with_ids(domain)
+        matched_aliases = match_aliases(domain, aliases or [])
+        return {
+            "ok": True,
+            "credentials": [c.picker_dict(cid) for cid, c in matched_creds],
+            "aliases": [a.public_dict() for a in matched_aliases],
+        }
+    if cmd == "get_credential":
+        domain = request.get("domain", "")
+        cred_id = request.get("id", "")
+        if not _valid_page_domain(domain) or not isinstance(cred_id, str) or not cred_id:
+            return {"ok": False, "error": "invalid request"}
+        cred = store.get_matched(domain, cred_id)
+        if cred is None:
+            return {"ok": False, "error": "credential not found for domain"}
+        return {"ok": True, "credential": cred.secret_dict(cred_id)}
     if cmd == "totp":
-        domain, username = request.get("domain", ""), request.get("username", "")
-        for c in store.match(domain):
-            if c.username == username and c.totp:
-                return {"ok": True, "totp": totp_codes.generate(c.totp)}
+        domain = request.get("domain", "")
+        cred_id = request.get("id", "")
+        if not _valid_page_domain(domain) or not isinstance(cred_id, str) or not cred_id:
+            return {"ok": False, "error": "invalid request"}
+        cred = store.get_matched(domain, cred_id)
+        if cred is not None and cred.totp:
+            code = totp_codes.generate(cred.totp)
+            if code:
+                return {"ok": True, "totp": code}
         return {"ok": False, "error": "no code for that login"}
-    return {"ok": False, "error": f"unknown cmd {cmd!r}"}
+    return {"ok": False, "error": "unknown command"}
 
 
 def serve(store: CredentialStore, *, aliases: list | None = None,
-         instream=None, outstream=None) -> None:
+          instream=None, outstream=None) -> None:
     """Blocking native-messaging loop. Returns when the extension disconnects (EOF)."""
     while True:
-        request = read_message(instream)
+        try:
+            request = read_message(instream)
+        except FramingError:
+            write_message({"ok": False, "error": "invalid message"}, outstream)
+            return
         if request is None:
             return
         write_message(handle(request, store, aliases), outstream)
+
+
+def _disable_core_dumps() -> None:
+    """Prevent core dumps from leaking the in-memory vault to disk."""
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError):
+        pass
 
 
 def _maybe_trigger_sync() -> None:
@@ -410,7 +705,6 @@ def _maybe_trigger_sync() -> None:
 
     Best-effort: never blocks and never raises. A debounce marker stops a multi-frame page from
     launching many syncs at once; `sync` itself holds a lock so only one ever runs."""
-    import os
     import subprocess
     import time
 
@@ -422,11 +716,14 @@ def _maybe_trigger_sync() -> None:
         if vault.exists() and (time.time() - vault.stat().st_mtime) < max_age:
             return  # fresh enough
         attempt = paths.sync_attempt_file()
-        if attempt.exists() and (time.time() - attempt.stat().st_mtime) < 300:
+        if attempt.exists() and not attempt.is_symlink() and (time.time() - attempt.stat().st_mtime) < 300:
             return  # already triggered recently
-        attempt.touch()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(attempt, flags, 0o600)
+        os.close(fd)
+        os.utime(attempt, None)
         subprocess.Popen(
-            [sys.executable, "-m", "icp.cli.app", "sync", "--background"],
+            [sys.executable, "-I", "-m", "icp.cli.app", "sync", "--background"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -436,13 +733,17 @@ def _maybe_trigger_sync() -> None:
 
 def main(argv=None) -> int:
     """Serve the local vault and optionally its cached Hide My Email aliases."""
+    _disable_core_dumps()
     _maybe_trigger_sync()
     try:
         from .store import load_vault
         store = load_vault(strict=True)
     except Exception:
-        if read_message() is not None:
-            write_message({"ok": False, "error": "Error reading the vault"})
+        try:
+            if read_message() is not None:
+                write_message({"ok": False, "error": "Error reading the vault"})
+        except FramingError:
+            write_message({"ok": False, "error": "invalid message"})
         return 0
     try:
         from ..hme.store import load_aliases

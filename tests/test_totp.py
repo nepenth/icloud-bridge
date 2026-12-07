@@ -46,15 +46,24 @@ class WireTests(unittest.TestCase):
         self.store = CredentialStore([
             Credential("example.com", "alice", "pw", totp=totp.uri_from_sidecar(APPLE_BLOCK))])
 
-    def test_match_sends_a_code_not_the_secret(self):
-        sent = handle({"cmd": "match", "domain": "example.com"}, self.store)["credentials"][0]
+    def test_match_omits_secret_and_live_code(self):
+        sent = handle({"cmd": "match", "domain": "https://example.com"}, self.store)["credentials"][0]
         self.assertNotIn("AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU", repr(sent))
-        self.assertEqual(len(sent["totp"]["code"]), 6)
+        self.assertNotIn("totp", sent)
+        self.assertTrue(sent["has_totp"])
+        by_id = handle({"cmd": "totp", "domain": "https://example.com", "id": sent["id"]}, self.store)
+        self.assertTrue(by_id["ok"])
+        self.assertEqual(len(by_id["totp"]["code"]), 6)
 
-    def test_totp_command_regenerates(self):
-        reply = handle({"cmd": "totp", "domain": "example.com", "username": "alice"}, self.store)
+    def test_totp_command_requires_matched_id(self):
+        sent = handle({"cmd": "match", "domain": "https://example.com"}, self.store)["credentials"][0]
+        reply = handle({"cmd": "totp", "domain": "https://example.com", "id": sent["id"]}, self.store)
+        self.assertTrue(reply["ok"])
         self.assertEqual(len(reply["totp"]["code"]), 6)
-        self.assertFalse(handle({"cmd": "totp", "domain": "example.com", "username": "bob"},
+        # Bare username without id or wrong domain must be rejected.
+        self.assertFalse(handle({"cmd": "totp", "domain": "https://example.com", "username": "alice"},
+                                self.store)["ok"])
+        self.assertFalse(handle({"cmd": "totp", "domain": "https://evil.com", "id": sent["id"]},
                                 self.store)["ok"])
 
 

@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Apple Passwords",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read-only iCloud Keychain autofill for Linux, via a native host.",
-  "permissions": ["nativeMessaging", "activeTab", "scripting", "storage"],
-  "host_permissions": ["http://*/*", "https://*/*"],
+  "permissions": ["nativeMessaging", "activeTab"],
+  "host_permissions": ["https://*/*"],
   "browser_specific_settings": {
     "gecko": { "id": "icp-linux@local", "strict_min_version": "115.0" }
   },
@@ -12,10 +12,10 @@
   "action": { "default_popup": "popup.html", "default_title": "Apple Passwords" },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
+      "matches": ["https://*/*"],
       "js": ["content.js"],
       "run_at": "document_idle",
-      "all_frames": true
+      "all_frames": false
     }
   ]
 }
