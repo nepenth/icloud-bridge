@@ -66,17 +66,18 @@ jobs:
 
       - name: Smoke-test installed package
         run: |
-          pkg=(packaging/arch/omarchy-icloud-passwords-*-any.pkg.tar.zst)
+          pkg=(packaging/arch/icloud-bridge-*-any.pkg.tar.zst)
           test -f "${pkg[0]}"
           pacman -U --noconfirm "${pkg[0]}"
+          /usr/bin/icloud-bridge --help >/dev/null
           /usr/bin/icp --help >/dev/null
-          /usr/bin/icp status --json | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["signed_in"] is False'
+          /usr/bin/icloud-bridge status --json | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["signed_in"] is False'
 
       - name: Upload Arch package artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: arch-package
-          path: packaging/arch/omarchy-icloud-passwords-*-any.pkg.tar.zst
+          path: packaging/arch/icloud-bridge-*-any.pkg.tar.zst
           if-no-files-found: error
 
   sign-pacman-repo:
@@ -139,18 +140,18 @@ jobs:
       - name: Verify complete signed artifact set
         run: |
           repo="release-artifacts/pacman-repo"
-          compgen -G "${repo}/omarchy-icloud-passwords-*-any.pkg.tar.zst" >/dev/null
-          compgen -G "${repo}/omarchy-icloud-passwords-*-any.pkg.tar.zst.sig" >/dev/null
+          compgen -G "${repo}/icloud-bridge-*-any.pkg.tar.zst" >/dev/null
+          compgen -G "${repo}/icloud-bridge-*-any.pkg.tar.zst.sig" >/dev/null
           for f in \
-            omarchy-icloud-passwords-repo.asc \
-            omarchy-icloud-passwords.db \
-            omarchy-icloud-passwords.db.sig \
-            omarchy-icloud-passwords.db.tar.gz \
-            omarchy-icloud-passwords.db.tar.gz.sig \
-            omarchy-icloud-passwords.files \
-            omarchy-icloud-passwords.files.sig \
-            omarchy-icloud-passwords.files.tar.gz \
-            omarchy-icloud-passwords.files.tar.gz.sig
+            icloud-bridge-repo.asc \
+            icloud-bridge.db \
+            icloud-bridge.db.sig \
+            icloud-bridge.db.tar.gz \
+            icloud-bridge.db.tar.gz.sig \
+            icloud-bridge.files \
+            icloud-bridge.files.sig \
+            icloud-bridge.files.tar.gz \
+            icloud-bridge.files.tar.gz.sig
           do
             test -s "${repo}/${f}"
           done
@@ -159,16 +160,16 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: ${{ github.ref_name }}
-          name: omarchy-icloud-passwords ${{ github.ref_name }}
+          name: icloud-bridge ${{ github.ref_name }}
           generate_release_notes: true
           make_latest: true
           draft: false
           prerelease: false
           fail_on_unmatched_files: true
           files: |
-            release-artifacts/pacman-repo/omarchy-icloud-passwords-*-any.pkg.tar.zst
-            release-artifacts/pacman-repo/omarchy-icloud-passwords-*-any.pkg.tar.zst.sig
-            release-artifacts/pacman-repo/omarchy-icloud-passwords-repo.asc
+            release-artifacts/pacman-repo/icloud-bridge-*-any.pkg.tar.zst
+            release-artifacts/pacman-repo/icloud-bridge-*-any.pkg.tar.zst.sig
+            release-artifacts/pacman-repo/icloud-bridge-repo.asc
 
       - name: Ensure fixed pacman-repo release exists
         run: |
@@ -177,34 +178,34 @@ jobs:
           fi
           gh release create "$PACMAN_REPO_TAG" \
             --target "$GITHUB_SHA" \
-            --title "omarchy-icloud-passwords pacman repository" \
+            --title "icloud-bridge pacman repository" \
             --notes "GPG-signed pacman repository assets for Arch and Omarchy Linux installs." \
             --latest=false
 
       - name: Update fixed pacman-repo release assets (zero-404 ordering)
         run: |
           repo="release-artifacts/pacman-repo"
-          pkg_file="$(compgen -G "${repo}/omarchy-icloud-passwords-*-any.pkg.tar.zst")"
+          pkg_file="$(compgen -G "${repo}/icloud-bridge-*-any.pkg.tar.zst")"
           pkg_name="$(basename "${pkg_file}")"
           sig_name="${pkg_name}.sig"
 
           # 1. Upload public key, new package, and package signature before updating DB metadata.
           gh release upload "$PACMAN_REPO_TAG" \
-            "${repo}/omarchy-icloud-passwords-repo.asc" \
+            "${repo}/icloud-bridge-repo.asc" \
             "${pkg_file}" \
             "${pkg_file}.sig" \
             --clobber
 
           # 2. Upload new signed pacman DB and files DB metadata.
           gh release upload "$PACMAN_REPO_TAG" \
-            "${repo}/omarchy-icloud-passwords.db" \
-            "${repo}/omarchy-icloud-passwords.db.sig" \
-            "${repo}/omarchy-icloud-passwords.db.tar.gz" \
-            "${repo}/omarchy-icloud-passwords.db.tar.gz.sig" \
-            "${repo}/omarchy-icloud-passwords.files" \
-            "${repo}/omarchy-icloud-passwords.files.sig" \
-            "${repo}/omarchy-icloud-passwords.files.tar.gz" \
-            "${repo}/omarchy-icloud-passwords.files.tar.gz.sig" \
+            "${repo}/icloud-bridge.db" \
+            "${repo}/icloud-bridge.db.sig" \
+            "${repo}/icloud-bridge.db.tar.gz" \
+            "${repo}/icloud-bridge.db.tar.gz.sig" \
+            "${repo}/icloud-bridge.files" \
+            "${repo}/icloud-bridge.files.sig" \
+            "${repo}/icloud-bridge.files.tar.gz" \
+            "${repo}/icloud-bridge.files.tar.gz.sig" \
             --clobber
 
           # 3. Remove obsolete older package tarballs only if our new package is still present.
@@ -215,7 +216,7 @@ jobs:
           fi
           mapfile -t obsolete_assets < <(
             printf '%s\n' "${current_assets}" \
-              | grep -E '^omarchy-icloud-passwords-.*[.]pkg[.]tar[.]zst([.]sig)?$' \
+              | grep -E '^icloud-bridge-.*[.]pkg[.]tar[.]zst([.]sig)?$' \
               | grep -Fv -e "${pkg_name}" -e "${sig_name}" || true
           )
           for asset in "${obsolete_assets[@]}"; do

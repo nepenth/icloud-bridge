@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Per-user Omarchy setup and idempotent upgrade helper for omarchy-icloud-passwords.
+# Per-user Omarchy setup and idempotent upgrade helper for icloud-bridge.
 #
 # Usage:
-#   icp-omarchy-setup [--anisette-url URL] [--allow-remote-anisette]
-#                     [--enable-bar-widget] [--no-bar-widget] [--force-plugin]
-#                     [--chrome-ext-id EXT_ID] [--no-timer]
+#   icloud-bridge-omarchy-setup [--anisette-url URL] [--allow-remote-anisette]
+#                               [--enable-bar-widget] [--no-bar-widget] [--force-plugin]
+#                               [--chrome-ext-id EXT_ID] [--no-timer]
 #
 # Safe to re-run after `pacman -Syu`: refreshes unmodified stock Quickshell plugin files
 # while preserving locally edited plugins unless --force-plugin is passed.
 set -euo pipefail
 
-ICP_BIN="/usr/bin/icp"
-ICP_HOST="/usr/lib/omarchy-icloud-passwords/icp-host"
-SHARE_DIR="/usr/share/omarchy-icloud-passwords"
+ICP_BIN="/usr/bin/icloud-bridge"
+ICP_HOST="/usr/lib/icloud-bridge/icp-host"
+SHARE_DIR="/usr/share/icloud-bridge"
 PLUGIN_SRC="$SHARE_DIR/plugin"
 EXT_DIR="$SHARE_DIR/extension"
 
@@ -110,7 +110,7 @@ else
   echo "configured: ${XDG_CONFIG_HOME:-$HOME/.config}/icp/config.json (require_keyring=on)"
 fi
 
-# 2. Compute path-derived Extension ID for /usr/share/omarchy-icloud-passwords/extension
+# 2. Compute path-derived Extension ID for /usr/share/icloud-bridge/extension
 #    and write user manifests for Chromium-family browsers that do not read /etc/opt/chrome/.
 DEFAULT_EXT_ID="$(/usr/bin/python3 -I -c '
 import hashlib, sys
@@ -178,17 +178,19 @@ fi
 #    automatically update BarWidget.qml without re-running icp-omarchy-setup.
 if [ "$INSTALL_BAR_WIDGET" -eq 1 ] && [ -f "$PLUGIN_SRC/manifest.json" ]; then
   PLUGINS_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
-  PLUGIN_ID="icloud.passwords"
+  PLUGIN_ID="icloud.bridge"
   PLUGIN_LINK="$PLUGINS_ROOT/$PLUGIN_ID"
   LEGACY_AUTHOR="$(id -un | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
   [ -n "$LEGACY_AUTHOR" ] || LEGACY_AUTHOR="user"
   LEGACY_ID="${LEGACY_AUTHOR}.icloud-passwords"
   LEGACY_DIR="$PLUGINS_ROOT/$LEGACY_ID"
+  LEGACY_V03_ID="icloud.passwords"
+  LEGACY_V03_LINK="$PLUGINS_ROOT/$LEGACY_V03_ID"
   LEGACY_STAMP="${XDG_CONFIG_HOME:-$HOME/.config}/icp/omarchy-plugin-hashes.json"
 
   mkdir -p "$PLUGINS_ROOT"
 
-  # Migrate older copied per-user plugin directories from v0.1.0-v0.1.2 to the symlinked plugin.
+  # Migrate older copied per-user plugin directories (v0.1.0-v0.1.2) or prior icloud.passwords symlink (v0.1.3-v0.3.0).
   if [ -d "$LEGACY_DIR" ] && [ ! -L "$LEGACY_DIR" ]; then
     if command -v omarchy >/dev/null 2>&1; then
       omarchy plugin disable "$LEGACY_ID" >/dev/null 2>&1 || true
@@ -196,6 +198,13 @@ if [ "$INSTALL_BAR_WIDGET" -eq 1 ] && [ -f "$PLUGIN_SRC/manifest.json" ]; then
     rm -rf "$LEGACY_DIR"
     rm -f "$LEGACY_STAMP"
     echo "migrated: removed legacy copied plugin $LEGACY_DIR (replaced with pacman-tracked symlink)"
+  fi
+  if [ -L "$LEGACY_V03_LINK" ]; then
+    if command -v omarchy >/dev/null 2>&1; then
+      omarchy plugin disable "$LEGACY_V03_ID" >/dev/null 2>&1 || true
+    fi
+    rm -f "$LEGACY_V03_LINK"
+    echo "migrated: removed legacy symlink $LEGACY_V03_LINK (replaced with $PLUGIN_ID)"
   fi
 
   if [ -L "$PLUGIN_LINK" ] && [ "$(readlink -f "$PLUGIN_LINK")" = "$PLUGIN_SRC" ]; then
@@ -240,6 +249,6 @@ echo "Setup complete!"
 echo "  1. Load unpacked Chrome extension from: $EXT_DIR"
 echo "     (Chrome automatically assigns ID $DEFAULT_EXT_ID — already allowed in /etc/opt/chrome/native-messaging-hosts/org.icp.native.json)"
 echo "  2. Configure your local Anisette URL if not yet set:"
-echo "     icp config --anisette-url http://127.0.0.1:6969"
-echo "  3. Sign in once: icp login"
-echo "  4. Launch anytime via Super+Space -> 'iCloud Passwords'"
+echo "     icloud-bridge-anisette-setup   (or: icloud-bridge config --anisette-url http://127.0.0.1:6969)"
+echo "  3. Sign in once: icloud-bridge login   (alias: icp login)"
+echo "  4. Launch anytime via Super+Space -> 'iCloud Bridge'"

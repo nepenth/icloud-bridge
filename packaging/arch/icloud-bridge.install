@@ -1,0 +1,24 @@
+post_install() {
+  cat <<'EOF'
+==> icloud-bridge installed.
+==> Complete one-time per-user setup as your regular user (not root):
+      icloud-bridge-anisette-setup                      # local rootless Podman Anisette (127.0.0.1:6969)
+      icloud-bridge-omarchy-setup --enable-bar-widget   # Omarchy bar widget, config, 6h sync timer
+      icloud-bridge login                               # sign in once (alias: icp login)
+==> Then load the Chrome extension from:
+      /usr/share/icloud-bridge/extension
+    (Its path-derived Extension ID is already registered for Chrome & Chromium.)
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> icloud-bridge upgraded.
+==> Your CLI, native host, and symlinked Omarchy bar widget updated automatically.
+==> If migrating from omarchy-icloud-passwords:
+      1. Run `icloud-bridge-omarchy-setup --enable-bar-widget` once to repoint the bar widget symlink.
+      2. In chrome://extensions, remove the old extension and Load unpacked from:
+           /usr/share/icloud-bridge/extension
+==> Otherwise, just click Reload in chrome://extensions if extension files changed.
+EOF
+}

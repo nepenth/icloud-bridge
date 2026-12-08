@@ -1,5 +1,5 @@
 # Maintainer: nepenth <16943149+nepenth@users.noreply.github.com>
-pkgname=omarchy-icloud-passwords
+pkgname=icloud-bridge
 _repo_root="$(cd "${startdir}/../.." && pwd)"
 _pyproject="${_repo_root}/pyproject.toml"
 _project_version="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${_pyproject}" | head -n 1)"
@@ -9,10 +9,13 @@ if [[ -z "${_project_version}" ]]; then
 fi
 pkgver="${_project_version//-/_}"
 pkgrel=1
-pkgdesc='Hardened iCloud Keychain client, Chrome extension, and Omarchy desktop integration'
+pkgdesc='Hardened Linux <-> iCloud bridge (Keychain Passwords, 2FA, Hide My Email, Safari Bookmarks) with Chrome & Omarchy integration'
 arch=('any')
-url='https://github.com/nepenth/omarchy-icloud-passwords'
+url='https://github.com/nepenth/icloud-bridge'
 license=('MIT')
+provides=('omarchy-icloud-passwords')
+replaces=('omarchy-icloud-passwords')
+conflicts=('omarchy-icloud-passwords')
 depends=(
   'python'
   'python-cryptography'
@@ -29,13 +32,13 @@ optdepends=(
   'chromium: Chromium browser autofill via pre-registered native messaging host'
   'xclip: clipboard fallback on X11 sessions'
 )
-install=omarchy-icloud-passwords.install
+install=icloud-bridge.install
 source=(
   'icp'
   'icp-host'
   'icp-omarchy-setup'
   'icp-anisette-setup'
-  'icloud-passwords.desktop'
+  'icloud-bridge.desktop'
   'icp-sync.service'
   'icp-sync.timer'
 )
@@ -55,11 +58,15 @@ package() {
     install -Dm644 "${_repo_root}/${rel}" "${lib_dir}/${rel}"
   done
 
-  # 2. Install isolated CLI, NativeMessagingHost, and per-user Omarchy/Anisette setup launchers.
-  install -Dm755 "${srcdir}/icp" "${pkgdir}/usr/bin/icp"
+  # 2. Install isolated CLI, NativeMessagingHost, and per-user Omarchy/Anisette setup launchers
+  #    with compatibility symlinks (`icp`, `icp-omarchy-setup`, `icp-anisette-setup`).
+  install -Dm755 "${srcdir}/icp" "${pkgdir}/usr/bin/icloud-bridge"
+  ln -s icloud-bridge "${pkgdir}/usr/bin/icp"
   install -Dm755 "${srcdir}/icp-host" "${lib_dir}/icp-host"
-  install -Dm755 "${srcdir}/icp-omarchy-setup" "${pkgdir}/usr/bin/icp-omarchy-setup"
-  install -Dm755 "${srcdir}/icp-anisette-setup" "${pkgdir}/usr/bin/icp-anisette-setup"
+  install -Dm755 "${srcdir}/icp-omarchy-setup" "${pkgdir}/usr/bin/icloud-bridge-omarchy-setup"
+  ln -s icloud-bridge-omarchy-setup "${pkgdir}/usr/bin/icp-omarchy-setup"
+  install -Dm755 "${srcdir}/icp-anisette-setup" "${pkgdir}/usr/bin/icloud-bridge-anisette-setup"
+  ln -s icloud-bridge-anisette-setup "${pkgdir}/usr/bin/icp-anisette-setup"
 
   # 3. Install hardened browser extension under a fixed root-owned path for path-derived ID stability.
   (
@@ -87,7 +94,7 @@ qml = (
     .replace("__ICP_BIN__", json.dumps(icp_bin)[1:-1])
 )
 (dst / "BarWidget.qml").write_text(qml, encoding="utf-8")
-' "${_repo_root}/omarchy/plugin" "${share_dir}/plugin" "icloud.passwords" "nepenth" "/usr/bin/icp"
+' "${_repo_root}/omarchy/plugin" "${share_dir}/plugin" "icloud.bridge" "nepenth" "/usr/bin/icloud-bridge"
   chmod 0644 "${share_dir}/plugin/manifest.json" "${share_dir}/plugin/BarWidget.qml"
   install -Dm644 "${_repo_root}/omarchy/plugin/KeychainIcon.qml" "${share_dir}/plugin/KeychainIcon.qml"
   install -Dm644 "${_repo_root}/omarchy/plugin/i18n/en.json" "${share_dir}/plugin/i18n/en.json"
@@ -103,18 +110,18 @@ qml = (
     "${share_dir}/anisette-podman/icp-anisette.container"
 
   # 5. Install floating TUI desktop entry, hicolor app icons, and systemd user units.
-  install -Dm644 "${srcdir}/icloud-passwords.desktop" "${pkgdir}/usr/share/applications/icloud-passwords.desktop"
+  install -Dm644 "${srcdir}/icloud-bridge.desktop" "${pkgdir}/usr/share/applications/icloud-bridge.desktop"
   for sz in 16 32 48 128 256; do
     install -Dm644 "${_repo_root}/extension/icons/icon-${sz}.png" \
-      "${pkgdir}/usr/share/icons/hicolor/${sz}x${sz}/apps/icloud-passwords.png"
+      "${pkgdir}/usr/share/icons/hicolor/${sz}x${sz}/apps/icloud-bridge.png"
   done
   install -Dm644 "${_repo_root}/extension/icons/icon.svg" \
-    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/icloud-passwords.svg"
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/icloud-bridge.svg"
   install -Dm644 "${srcdir}/icp-sync.service" "${pkgdir}/usr/lib/systemd/user/icp-sync.service"
   install -Dm644 "${srcdir}/icp-sync.timer" "${pkgdir}/usr/lib/systemd/user/icp-sync.timer"
 
   # 6. Install root-owned Chrome & Chromium native messaging host manifests wired to the
-  #    deterministic path-derived Extension ID of /usr/share/omarchy-icloud-passwords/extension.
+  #    deterministic path-derived Extension ID of /usr/share/icloud-bridge/extension.
   local manifest_tmp
   manifest_tmp="$(mktemp)"
   /usr/bin/python3 -I -c '

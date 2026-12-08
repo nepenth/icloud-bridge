@@ -1,10 +1,6 @@
-# iCloud Keychain for Linux
+# iCloud Bridge (`icloud-bridge`)
 
-**Unofficial** client for iCloud Keychain. Sign in with your Apple ID and
-`icp` registers this computer as one of your Apple devices, then downloads your passwords into a
-private, encrypted store on your machine. A browser extension fills them in for you, just like the
-Passwords app on a Mac or iPhone. Your Hide My Email addresses show up too. This project is a 
-reverse engineering attempt and **is not affiliated with Apple in any way**.
+**Unofficial** Linux ↔ iCloud bridge for **iCloud Keychain Passwords**, **2FA verification codes**, **Hide My Email**, and **Safari Bookmarks**, with a hardened Chrome/Chromium extension and first-class Arch / Omarchy Linux desktop integration. Sign in once with your Apple ID and `icloud-bridge` (short alias: `icp`) registers this computer as one of your Apple devices, decrypting your iCloud Keychain and Safari Bookmarks into private, keyring-encrypted local stores. This project is an independent reverse-engineering effort and **is not affiliated with Apple in any way**.
 
 > This is **untested** with Advanced Data Protection enabled. Any help with this will be appreciated -
 > let me know if you have any issues with ADP enabled (also lmk if it works). Please don't spam escrow attempts!
@@ -142,20 +138,21 @@ shared with you are not yet.
 ## All commands
 
 ```
-login    sign in, join your iCloud Keychain, and download your passwords
-show     browse and search your passwords and Hide My Email addresses
-sync     refresh your passwords now (--background for unattended runs, --force)
-status   last sync, next allowed sync, whether a login is needed (--json)
-config   view or persist settings (~/.config/icp/config.json: anisette_url, require_keyring)
-diag     read-only diagnostics: zones, groups (counts only, no secrets)
-logout   shred local session, encrypted caches, and master key (--wipe-device, --keep-key)
+login      sign in, join your iCloud Keychain, and download your passwords & bookmarks
+show       browse and search your passwords and Hide My Email addresses
+bookmarks  browse, search, or sync Safari iCloud Bookmarks (--sync, --json)
+sync       refresh your passwords & bookmarks now (--background for unattended runs, --force)
+status     last sync, next allowed sync, whether a login is needed (--json)
+config     view or persist settings (~/.config/icp/config.json: anisette_url, require_keyring)
+diag       read-only diagnostics: zones, groups (counts only, no secrets)
+logout     shred local session, encrypted caches, and master key (--wipe-device, --keep-key)
 ```
 
-## Omarchy Linux & Hardened Chrome Package
+## Arch / Omarchy Linux & Hardened Chrome Package
 
-This fork (`omarchy-icloud-passwords`) includes a security-hardened extension/host/vault stack (closed Shadow DOM autofill with clickjacking protection, HTTPS-only top-frame scope, two-step least-privilege native protocol, public-suffix domain isolation, domain-separated HKDF vault encryption, and sensitive Wayland clipboard auto-clear) plus an `arch=('any')` Arch/Omarchy `pacman` package with a GPG-signed repository, floating TUI launcher, systemd user sync timer, and native Quickshell bar widget.
+`icloud-bridge` includes a security-hardened extension/host/vault stack (closed Shadow DOM autofill with clickjacking protection, HTTPS-only top-frame scope, two-step least-privilege native protocol, public-suffix domain isolation, domain-separated HKDF vault encryption, and sensitive Wayland clipboard auto-clear) plus an `arch=('any')` Arch/Omarchy `pacman` package with a GPG-signed repository, rootless Podman Windows-ADI Anisette helper (`icloud-bridge-anisette-setup`), floating TUI launcher, systemd user sync timer, and native Omarchy Quickshell bar widget.
 
-See [omarchy/README.md](omarchy/README.md) for the signed pacman repository and Omarchy + Chrome setup guide.
+See [omarchy/README.md](omarchy/README.md) for the signed pacman repository and Arch / Omarchy + Chrome setup guide.
 
 ## Credits
 

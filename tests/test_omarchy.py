@@ -82,7 +82,9 @@ class OmarchyAssetsTests(unittest.TestCase):
         import hashlib
 
         pkgbuild = (REPO / "packaging/arch/PKGBUILD").read_text()
-        self.assertIn("pkgname=omarchy-icloud-passwords", pkgbuild)
+        self.assertIn("pkgname=icloud-bridge", pkgbuild)
+        self.assertIn("replaces=('omarchy-icloud-passwords')", pkgbuild)
+        self.assertIn("provides=('omarchy-icloud-passwords')", pkgbuild)
         self.assertIn("arch=('any')", pkgbuild)
         self.assertIn("org.icp.native.json", pkgbuild)
         self.assertNotIn("com.icloud.passwords.json", pkgbuild)
@@ -92,16 +94,16 @@ class OmarchyAssetsTests(unittest.TestCase):
             body = launcher.read_text()
             self.assertIn("/usr/bin/python3 -I", body)
             self.assertIn("unset PYTHONPATH", body)
-            self.assertIn("/usr/lib/omarchy-icloud-passwords", body)
+            self.assertIn("/usr/lib/icloud-bridge", body)
 
-        desktop = (REPO / "packaging/arch/icloud-passwords.desktop").read_text()
-        self.assertIn("Exec=xdg-terminal-exec --app-id=TUI.float -e /usr/bin/icp show", desktop)
+        desktop = (REPO / "packaging/arch/icloud-bridge.desktop").read_text()
+        self.assertIn("Exec=xdg-terminal-exec --app-id=TUI.float -e /usr/bin/icloud-bridge show", desktop)
 
-        # Deterministic path-derived ID for /usr/share/omarchy-icloud-passwords/extension
-        ext_path = "/usr/share/omarchy-icloud-passwords/extension"
+        # Deterministic path-derived ID for /usr/share/icloud-bridge/extension
+        ext_path = "/usr/share/icloud-bridge/extension"
         digest = hashlib.sha256(ext_path.encode("utf-8")).hexdigest()[:32]
         ext_id = "".join(chr(ord("a") + int(c, 16)) for c in digest)
-        self.assertEqual(ext_id, "gokleeciecmjoffdhnebkincgpfjeggp")
+        self.assertEqual(ext_id, "bjdjhhckiephagmdhknfppialmgeeefg")
         # Ensure manifest.json does NOT embed a world-readable public "key" for unpacked installs.
         manifest = json.loads((REPO / "extension/manifest.json").read_text())
         self.assertNotIn("key", manifest)

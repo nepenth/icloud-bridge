@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Name=iCloud Bridge
+Comment=Browse iCloud Keychain passwords, 2FA codes, and Safari Bookmarks
+Exec=xdg-terminal-exec --app-id=TUI.float -e /usr/bin/icloud-bridge show
+Terminal=false
+Type=Application
+Icon=icloud-bridge
+Categories=Utility;Security;
+StartupNotify=true

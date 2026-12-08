@@ -1,5 +1,5 @@
 {
-  "title": "iCloud Passwords",
+  "title": "iCloud Bridge",
   "status.signedIn": "Vault synced",
   "status.keyringLocked": "Keyring locked",
   "status.needsLogin": "Sign-in required",
@@ -16,9 +16,9 @@
   "action.open": "Open Passwords",
   "action.sync": "Sync Now",
   "action.login": "Sign In",
-  "tooltip.ok": "iCloud Passwords — synced (right-click to browse)",
-  "tooltip.keyringLocked": "iCloud Passwords — unlock keyring to access vault",
-  "tooltip.needsLogin": "iCloud Passwords — sign-in required",
-  "tooltip.signedOut": "iCloud Passwords — not signed in",
-  "tooltip.error": "iCloud Passwords — sync error"
+  "tooltip.ok": "iCloud Bridge — synced (right-click to browse)",
+  "tooltip.keyringLocked": "iCloud Bridge — unlock keyring to access vault",
+  "tooltip.needsLogin": "iCloud Bridge — sign-in required",
+  "tooltip.signedOut": "iCloud Bridge — not signed in",
+  "tooltip.error": "iCloud Bridge — sync error"
 }

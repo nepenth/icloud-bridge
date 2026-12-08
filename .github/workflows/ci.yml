@@ -59,17 +59,20 @@ jobs:
 
       - name: Smoke-test installed Arch package
         run: |
-          pkg=(packaging/arch/omarchy-icloud-passwords-*-any.pkg.tar.zst)
+          pkg=(packaging/arch/icloud-bridge-*-any.pkg.tar.zst)
           test -f "${pkg[0]}"
           pacman -U --noconfirm "${pkg[0]}"
+          /usr/bin/icloud-bridge --help >/dev/null
           /usr/bin/icp --help >/dev/null
-          /usr/bin/icp status --json | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["signed_in"] is False'
+          /usr/bin/icloud-bridge status --json | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["signed_in"] is False'
           test -f /etc/opt/chrome/native-messaging-hosts/org.icp.native.json
           test -f /etc/chromium/native-messaging-hosts/org.icp.native.json
-          test -f /usr/share/applications/icloud-passwords.desktop
+          test -f /usr/share/applications/icloud-bridge.desktop
           test -f /usr/lib/systemd/user/icp-sync.service
           test -f /usr/lib/systemd/user/icp-sync.timer
+          test -x /usr/bin/icloud-bridge-omarchy-setup
           test -x /usr/bin/icp-omarchy-setup
+          test -x /usr/bin/icloud-bridge-anisette-setup
           test -x /usr/bin/icp-anisette-setup
-          test -f /usr/share/omarchy-icloud-passwords/anisette-podman/icp-anisette.container
-          test -x /usr/lib/omarchy-icloud-passwords/icp-host
+          test -f /usr/share/icloud-bridge/anisette-podman/icp-anisette.container
+          test -x /usr/lib/icloud-bridge/icp-host

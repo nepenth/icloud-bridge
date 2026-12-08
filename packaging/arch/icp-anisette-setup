@@ -10,8 +10,8 @@
 # installs a rootless Podman Quadlet, and configures ~/.config/icp/config.json.
 set -euo pipefail
 
-ASSETS_DIR="/usr/share/omarchy-icloud-passwords/anisette-podman"
-ICP_BIN="/usr/bin/icp"
+ASSETS_DIR="/usr/share/icloud-bridge/anisette-podman"
+ICP_BIN="/usr/bin/icloud-bridge"
 STATE_BASE="${XDG_STATE_HOME:-$HOME/.local/state}/icp-anisette"
 QUADLET_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
 
@@ -67,7 +67,7 @@ if ! command -v podman >/dev/null 2>&1; then
 fi
 
 if [ ! -f "$ASSETS_DIR/Containerfile" ]; then
-  echo "error: missing $ASSETS_DIR/Containerfile (is omarchy-icloud-passwords installed?)" >&2
+  echo "error: missing $ASSETS_DIR/Containerfile (is icloud-bridge installed?)" >&2
   exit 1
 fi
 

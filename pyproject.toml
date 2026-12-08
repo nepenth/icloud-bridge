@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "icp-linux"
-version = "0.3.0"
-description = "Register as an Apple device and sync iCloud Keychain on Linux"
+name = "icloud-bridge"
+version = "0.4.0"
+description = "Hardened Linux <-> iCloud bridge for Keychain Passwords, 2FA, Hide My Email, and Safari Bookmarks"
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.31",
@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
+icloud-bridge = "icp.cli.app:main"
 icp = "icp.cli.app:main"
 
 [tool.setuptools.packages.find]

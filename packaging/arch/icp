@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# System-packaged isolated CLI launcher for omarchy-icloud-passwords.
+# System-packaged isolated CLI launcher for icloud-bridge.
 # Runs Python in isolated mode (-I) with inherited PYTHON* variables scrubbed
-# and imports exclusively from the root-owned /usr/lib/omarchy-icloud-passwords tree.
+# and imports exclusively from the root-owned /usr/lib/icloud-bridge tree.
 set -euo pipefail
 
 unset PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTHONINSPECT PYTHONUSERBASE PYTHONOPTIMIZE
 
-exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/omarchy-icloud-passwords"); from icp.cli.app import main; raise SystemExit(main())' "$@"
+exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/icloud-bridge"); from icp.cli.app import main; raise SystemExit(main())' "$@"

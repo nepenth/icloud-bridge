@@ -1,17 +1,17 @@
 {
   "schemaVersion": 1,
   "id": "__PLUGIN_ID__",
-  "name": "iCloud Passwords",
+  "name": "iCloud Bridge",
   "version": "1.0.0",
   "author": "__PLUGIN_AUTHOR__",
-  "description": "Status indicator and quick launcher for iCloud Keychain on Linux",
+  "description": "Status indicator and quick launcher for iCloud Bridge on Linux",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "iCloud Passwords",
-    "description": "Shows iCloud Keychain sync status and opens the passwords TUI",
+    "displayName": "iCloud Bridge",
+    "description": "Shows iCloud Bridge sync status and opens the passwords TUI",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"

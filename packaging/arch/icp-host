@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# System-packaged isolated NativeMessagingHost launcher for omarchy-icloud-passwords.
+# System-packaged isolated NativeMessagingHost launcher for icloud-bridge.
 # Invoked by Chrome/Chromium with extension stdio; never trusts inherited PYTHON* variables
 # or user-writable launcher paths.
 set -euo pipefail
@@ -14,4 +14,4 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
   fi
 fi
 
-exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/omarchy-icloud-passwords"); from icp.vault.host import main; raise SystemExit(main())'
+exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/icloud-bridge"); from icp.vault.host import main; raise SystemExit(main())'

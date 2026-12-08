@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Generate a GPG-signed Arch pacman repository for omarchy-icloud-passwords.
+# Generate a GPG-signed Arch pacman repository for icloud-bridge.
 #
 # Signing is REQUIRED by default (SigLevel = Required).
 # Supply PACMAN_GPG_PRIVATE_KEY (armored private key) and optional PACMAN_GPG_PASSPHRASE.
 # Pass --unsigned-local ONLY for local developer smoke tests (never in release CI).
 set -euo pipefail
 
-repo_name="${ICP_PACMAN_REPO_NAME:-omarchy-icloud-passwords}"
+repo_name="${ICP_PACMAN_REPO_NAME:-icloud-bridge}"
 unsigned_local=0
 positional=()
 

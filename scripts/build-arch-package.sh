@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the omarchy-icloud-passwords Arch package via makepkg.
+# Build the icloud-bridge Arch package via makepkg.
 # Works both locally as a normal user and inside an Arch CI container running as root.
 set -euo pipefail
 
