@@ -196,6 +196,42 @@ class OmarchyAssetsTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0, f"{script.name} accepted remote URL without opt-in")
 
+        # icp-anisette-setup must reject privileged/invalid ports cleanly.
+        for bad_port in ("80", "0", "70000", "6969;id"):
+            res = subprocess.run(
+                ["bash", str(REPO / "packaging/arch/icp-anisette-setup"), "--port", bad_port],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(res.returncode, 0, f"icp-anisette-setup accepted port {bad_port!r}")
+
+    def test_anisette_podman_assets_are_pinned_and_hardened(self):
+        import importlib.util
+
+        cf = (REPO / "omarchy/anisette-podman/Containerfile").read_text()
+        self.assertIn("FROM docker.io/library/debian@sha256:", cf)
+        self.assertIn("cfb858ce36e6c6a17e7230c89146deb4ff71a417", cf)
+        self.assertIn("b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024", cf)
+
+        quad = (REPO / "omarchy/anisette-podman/icp-anisette.container").read_text()
+        for directive in ("DropCapability=ALL", "NoNewPrivileges=true", "ReadOnly=true",
+                          "UserNS=keep-id", "--host 127.0.0.1", ":/icloud:ro,Z",
+                          "Network=pasta:--host-lo-to-ns-lo,-T,none,-U,none,-t,127.0.0.1/6969:6969"):
+            self.assertIn(directive, quad)
+        self.assertNotIn("Network=host", quad)
+
+        spec = importlib.util.spec_from_file_location(
+            "fetch_icloud_msstore", REPO / "omarchy/anisette-podman/fetch_icloud_msstore.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # Every supported PFN must have a pinned SHA-256 digest.
+        self.assertTrue(mod.SUPPORTED_PFNS)
+        for pfn in mod.SUPPORTED_PFNS:
+            self.assertIn(pfn, mod.PINNED_PACKAGE_SHA256)
+        self.assertTrue(mod._is_official_delivery_url("https://tlu.dl.delivery.mp.microsoft.com/file"))
+        self.assertFalse(mod._is_official_delivery_url("https://evil.example/file"))
+        self.assertFalse(mod._is_official_delivery_url("file:///etc/passwd"))
+
     def test_status_never_prompts_locked_keyring(self):
         class _LockedColl:
             def __init__(self):

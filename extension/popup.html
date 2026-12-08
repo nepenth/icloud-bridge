@@ -4,68 +4,319 @@
   <meta charset="utf-8">
   <style>
     :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --surface: #f5f5f7;
+      --surface-hover: #e9eef7;
       --ink: #1d1d1f;
-      --muted: #86868b;
-      --line: #e8e8ed;
-      --hover: #f5f5f7;
+      --muted: #6e6e73;
+      --line: #e5e5ea;
       --accent: #0071e3;
+      --accent-soft: rgba(0, 113, 227, 0.12);
+      --accent-border: rgba(0, 113, 227, 0.30);
+      --ok: #1b8a4b;
+      --err: #d70015;
+      --shadow: rgba(0, 0, 0, 0.08);
     }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #16181d;
+        --surface: #20242c;
+        --surface-hover: #29303c;
+        --ink: #f5f5f7;
+        --muted: #9aa0aa;
+        --line: #2d323d;
+        --accent: #38bdf8;
+        --accent-soft: rgba(56, 189, 248, 0.15);
+        --accent-border: rgba(56, 189, 248, 0.36);
+        --ok: #34d399;
+        --err: #f87171;
+        --shadow: rgba(0, 0, 0, 0.35);
+      }
+    }
+
     * { box-sizing: border-box; }
     body {
-      font: 13px -apple-system, system-ui, "Segoe UI", sans-serif;
-      width: 320px; margin: 0; background: #fff; color: var(--ink);
+      font: 13px -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif;
+      width: 368px;
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
     }
-    header {
-      display: flex; align-items: baseline; justify-content: space-between;
-      padding: 14px 16px 10px;
-    }
-    header h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
-    header .count { font-size: 11px; color: var(--muted); }
 
-    #status {
-      padding: 0 16px 10px; color: var(--muted); font-size: 12px;
+    header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 14px 10px;
+    }
+    header img {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      flex: none;
+    }
+    header .brand {
+      min-width: 0;
+      flex: 1;
+    }
+    header h1 {
+      font-size: 14px;
+      font-weight: 600;
+      margin: 0;
+      letter-spacing: -0.01em;
+    }
+    header .count {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .controls {
+      padding: 0 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
       border-bottom: 1px solid var(--line);
     }
-    #status .err { color: #d70015; }
 
-    #list { padding: 6px; max-height: 360px; overflow-y: auto; }
-    #list:empty::after {
-      content: "No saved logins for this site";
-      display: block; padding: 22px 10px; text-align: center;
-      color: var(--muted); font-size: 12px;
+    .search-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    #search {
+      width: 100%;
+      padding: 7px 28px 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      font: inherit;
+      font-size: 12.5px;
+      outline: none;
+      transition: border-color 120ms ease;
+    }
+    #search:focus {
+      border-color: var(--accent);
+    }
+    #search::placeholder {
+      color: var(--muted);
+    }
+    #clear-search {
+      position: absolute;
+      right: 6px;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 14px;
+      line-height: 1;
+      padding: 2px 5px;
+      border-radius: 4px;
+      display: none;
+    }
+    #clear-search.visible {
+      display: block;
+    }
+    #clear-search:hover {
+      color: var(--ink);
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+      background: var(--surface);
+      padding: 3px;
+      border-radius: 8px;
+    }
+    .tab {
+      flex: 1;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 5px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .tab:hover {
+      color: var(--ink);
+    }
+    .tab.active {
+      background: var(--bg);
+      color: var(--ink);
+      box-shadow: 0 1px 3px var(--shadow);
+    }
+
+    #status {
+      padding: 7px 14px 5px;
+      color: var(--muted);
+      font-size: 11.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    #status .err { color: var(--err); }
+    #status .toast {
+      color: var(--ok);
+      font-weight: 500;
+      flex: none;
+    }
+
+    #list {
+      padding: 4px 8px 10px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .empty {
+      padding: 26px 14px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
     }
 
     .cred {
-      display: flex; align-items: center; gap: 10px;
-      padding: 9px 10px; border-radius: 8px; cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 9px 10px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 100ms ease;
     }
-    .cred:hover { background: var(--hover); }
-    .cred .avatar {
-      width: 28px; height: 28px; flex: none; border-radius: 6px;
-      display: grid; place-items: center; font-weight: 600; font-size: 13px;
-      text-transform: uppercase; color: var(--muted);
-      background: var(--hover); border: 1px solid var(--line);
+    .cred:hover, .cred:focus-within {
+      background: var(--surface);
     }
-    .cred:hover .avatar { background: #fff; }
-    .cred .meta { min-width: 0; flex: 1; }
-    .cred .u { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .cred .d { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .cred .code {
-      flex: none; font-size: 11px; color: var(--accent);
-      background: transparent; border: 1px solid #d2e4ff;
-      padding: 2px 7px; border-radius: 5px; cursor: pointer;
+    .cred-main {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
     }
-    .cred .code:hover { background: #eaf3ff; }
-    .cred .fill { flex: none; font-size: 11px; color: var(--accent); opacity: 0; }
-    .cred:hover .fill { opacity: 1; }
+    .avatar {
+      width: 30px;
+      height: 30px;
+      flex: none;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      font-weight: 600;
+      font-size: 13px;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+    }
+    .meta {
+      min-width: 0;
+      flex: 1;
+    }
+    .u {
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .d {
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 1px;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      padding-left: 40px;
+    }
+    .btn {
+      font: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      padding: 3px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: border-color 100ms ease, background 100ms ease, color 100ms ease;
+    }
+    .btn:hover {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .btn.primary {
+      color: var(--accent);
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+    }
+    .btn.primary:hover {
+      background: var(--accent);
+      color: #ffffff;
+    }
+    .btn.copied {
+      color: var(--ok);
+      border-color: var(--ok);
+    }
+
+    .totp-banner {
+      margin-left: 40px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .totp-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+    }
+    .totp-rem {
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
   </style>
 </head>
 <body>
   <header>
-    <h1>iCloud Passwords</h1>
-    <span class="count" id="subcount"></span>
+    <img src="icons/icon-32.png" alt="">
+    <div class="brand">
+      <h1>iCloud Passwords</h1>
+      <div class="count" id="subcount">Connecting...</div>
+    </div>
   </header>
-  <div id="status">Connecting...</div>
+
+  <div class="controls">
+    <div class="search-wrap">
+      <input id="search" type="search" placeholder="Search all logins or aliases..." autocomplete="off" spellcheck="false">
+      <button id="clear-search" type="button" title="Clear search">&times;</button>
+    </div>
+    <div class="tabs" role="tablist">
+      <button class="tab active" id="tab-site" type="button" role="tab" aria-selected="true">This Site</button>
+      <button class="tab" id="tab-all" type="button" role="tab" aria-selected="false">All Logins</button>
+      <button class="tab" id="tab-hme" type="button" role="tab" aria-selected="false">Hide My Email</button>
+    </div>
+  </div>
+
+  <div id="status"><span id="status-text">Connecting...</span><span class="toast" id="toast"></span></div>
   <div id="list"></div>
   <script src="popup.js"></script>
 </body>

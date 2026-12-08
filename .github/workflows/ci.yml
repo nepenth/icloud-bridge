@@ -44,6 +44,7 @@ jobs:
             packaging/arch/icp \
             packaging/arch/icp-host \
             packaging/arch/icp-omarchy-setup \
+            packaging/arch/icp-anisette-setup \
             scripts/build-arch-package.sh \
             scripts/build-pacman-repo.sh
           node --check extension/background.js
@@ -69,4 +70,6 @@ jobs:
           test -f /usr/lib/systemd/user/icp-sync.service
           test -f /usr/lib/systemd/user/icp-sync.timer
           test -x /usr/bin/icp-omarchy-setup
+          test -x /usr/bin/icp-anisette-setup
+          test -f /usr/share/omarchy-icloud-passwords/anisette-podman/icp-anisette.container
           test -x /usr/lib/omarchy-icloud-passwords/icp-host

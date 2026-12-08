@@ -229,9 +229,21 @@
 
   // Closed Shadow DOM host: completely opaque to page scripts, CSS, and synthetic DOM events.
   let menuHost = null;
+  let menuAnchor = null;
   let menuHostObserver = null;
   let menuExpectedPos = null;
   let menuTampered = false;
+  let menuRows = [];
+  let menuKeySelectedIdx = -1;
+
+  function setMenuKeySelection(idx) {
+    if (!menuRows.length) return;
+    menuKeySelectedIdx = ((idx % menuRows.length) + menuRows.length) % menuRows.length;
+    for (let i = 0; i < menuRows.length; i++) {
+      menuRows[i].el.classList.toggle("selected", i === menuKeySelectedIdx);
+    }
+    menuRows[menuKeySelectedIdx].el.scrollIntoView({ block: "nearest" });
+  }
 
   function removeMenu() {
     if (menuHostObserver) {
@@ -242,8 +254,11 @@
       menuHost.remove();
       menuHost = null;
     }
+    menuAnchor = null;
     menuExpectedPos = null;
     menuTampered = false;
+    menuRows = [];
+    menuKeySelectedIdx = -1;
   }
 
   function isMenuHostUntampered(host) {
@@ -284,58 +299,138 @@
 
     const style = document.createElement("style");
     style.textContent = `
+      :host {
+        color-scheme: light dark;
+      }
       .menu {
-        min-width: ${Math.max(Math.round(rect.width), 240)}px;
-        max-width: 360px;
-        max-height: ${Math.max(160, Math.round(window.innerHeight - rect.bottom - 12))}px;
+        min-width: ${Math.max(Math.round(rect.width), 268)}px;
+        max-width: 380px;
+        max-height: ${Math.max(180, Math.round(window.innerHeight - rect.bottom - 14))}px;
         overflow-y: auto;
-        background: #fff;
-        color: #111;
+        background: #ffffff;
+        color: #1d1d1f;
         text-align: left;
-        border: 1px solid #c7c7c7;
-        border-radius: 8px;
-        box-shadow: 0 6px 24px rgba(0, 0, 0, 0.22);
-        font: 13px -apple-system, system-ui, sans-serif;
+        border: 1px solid #d5d7dc;
+        border-radius: 10px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.20);
+        font: 13px -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif;
+        padding: 4px;
       }
       .hdr {
-        padding: 6px 10px;
-        color: #555;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 6px 8px;
+        color: #6e6e73;
         font-size: 11px;
-        border-bottom: 1px solid #eee;
+        font-weight: 500;
         user-select: none;
       }
       .hdr.sep {
-        border-top: 1px solid #eee;
+        margin-top: 4px;
+        padding-top: 8px;
+        border-top: 1px solid #e5e5ea;
+      }
+      .hint {
+        font-size: 10px;
+        opacity: 0.75;
       }
       .row {
-        display: block;
+        display: flex;
+        align-items: center;
+        gap: 9px;
         width: 100%;
         box-sizing: border-box;
         border: 0;
-        background: #fff;
-        color: #111;
-        padding: 8px 10px;
+        border-radius: 7px;
+        background: transparent;
+        color: inherit;
+        padding: 7px 8px;
         cursor: pointer;
         text-align: left;
         font: inherit;
       }
-      .row:hover, .row:focus {
-        background: #f1f5ff;
+      .row:hover, .row:focus, .row.selected {
+        background: rgba(0, 113, 227, 0.11);
         outline: none;
       }
-      .site {
-        font-size: 11px;
-        color: #777;
+      .av {
+        width: 26px;
+        height: 26px;
+        flex: none;
+        border-radius: 6px;
+        display: grid;
+        place-items: center;
+        font-size: 12px;
+        font-weight: 600;
+        text-transform: uppercase;
+        color: #0071e3;
+        background: rgba(0, 113, 227, 0.12);
+        border: 1px solid rgba(0, 113, 227, 0.26);
+      }
+      .body {
+        min-width: 0;
+        flex: 1;
+      }
+      .line {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .user {
+        font-weight: 500;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .pill {
+        flex: none;
+        font-size: 10px;
+        font-weight: 600;
+        color: #0071e3;
+        background: rgba(0, 113, 227, 0.12);
+        border: 1px solid rgba(0, 113, 227, 0.28);
+        border-radius: 4px;
+        padding: 1px 5px;
       }
       .sub {
         font-size: 11px;
-        color: #777;
+        color: #6e6e73;
         margin-top: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .badge {
         font-size: 11px;
         color: #0071e3;
         margin-top: 2px;
+      }
+      @media (prefers-color-scheme: dark) {
+        .menu {
+          background: #181b21;
+          color: #f5f5f7;
+          border-color: #2f3542;
+          box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
+        }
+        .hdr, .sub {
+          color: #9aa0aa;
+        }
+        .hdr.sep {
+          border-top-color: #2c313c;
+        }
+        .row:hover, .row:focus, .row.selected {
+          background: rgba(56, 189, 248, 0.15);
+        }
+        .av, .pill {
+          color: #38bdf8;
+          background: rgba(56, 189, 248, 0.14);
+          border-color: rgba(56, 189, 248, 0.34);
+        }
+        .badge {
+          color: #38bdf8;
+        }
       }
     `;
     shadow.appendChild(style);
@@ -343,17 +438,35 @@
     const menu = document.createElement("div");
     menu.className = "menu";
 
-    function addHeader(text, sep) {
+    function addHeader(text, sep, showHint) {
       const el = document.createElement("div");
       el.className = sep ? "hdr sep" : "hdr";
-      el.textContent = text;
+      const lbl = document.createElement("span");
+      lbl.textContent = text;
+      el.appendChild(lbl);
+      if (showHint) {
+        const hint = document.createElement("span");
+        hint.className = "hint";
+        hint.textContent = "↑↓ · Enter";
+        el.appendChild(hint);
+      }
       menu.appendChild(el);
     }
 
-    function addRow(onPick) {
+    function addRow(avatarChar, onPick) {
       const row = document.createElement("button");
       row.type = "button";
       row.className = "row";
+      const av = document.createElement("div");
+      av.className = "av";
+      av.textContent = avatarChar;
+      const body = document.createElement("div");
+      body.className = "body";
+      row.append(av, body);
+
+      const entry = { el: row, pick: onPick };
+      menuRows.push(entry);
+
       row.addEventListener("pointerdown", (e) => {
         if (!hasTrustedGesture(e) || !isMenuHostUntampered(host)) {
           removeMenu();
@@ -371,7 +484,7 @@
           onPick();
         }
       });
-      return row;
+      return { row, body };
     }
 
     if (creds.length) {
@@ -379,64 +492,64 @@
         codes
           ? `Verification code · ${location.hostname}`
           : `iCloud Passwords · ${location.hostname}`,
-        false
+        false,
+        true
       );
     }
 
     for (const cred of creds) {
-      const row = addRow(() => (codes ? fillCode(cred.id, anchor) : fillOnDemand(cred, anchor)));
+      const ch = ((cred.title || cred.domain || cred.username || "?").trim()).charAt(0) || "?";
+      const { row, body } = addRow(ch, () => (codes ? fillCode(cred.id, anchor) : fillOnDemand(cred, anchor)));
       const website = cred.domain || cred.title || "";
-      const name = document.createElement("div");
-      if (cred.username && website) {
-        const user = document.createElement("span");
-        user.textContent = cred.username;
-        const site = document.createElement("span");
-        site.className = "site";
-        site.textContent = ` (${website})`;
-        name.appendChild(user);
-        name.appendChild(site);
-      } else {
-        name.textContent = cred.username || website || "(no title)";
+      const line = document.createElement("div");
+      line.className = "line";
+      const user = document.createElement("span");
+      user.className = "user";
+      user.textContent = cred.username || website || "(no title)";
+      line.appendChild(user);
+      if (cred.has_totp) {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        pill.textContent = "2FA";
+        line.appendChild(pill);
       }
-      row.appendChild(name);
+      body.appendChild(line);
 
       if (codes) {
         const hint = document.createElement("div");
         hint.className = "badge";
-        hint.textContent = "Click to fill fresh 2FA code";
-        row.appendChild(hint);
+        hint.textContent = "Click or press Enter to fill fresh 2FA code";
+        body.appendChild(hint);
         menu.appendChild(row);
         continue;
       }
 
-      if (cred.has_totp) {
-        const badge = document.createElement("div");
-        badge.className = "badge";
-        badge.textContent = "Includes verification code";
-        row.appendChild(badge);
-      }
       const rel = relTime(cred.last_used || cred.mdat);
-      if (rel) {
+      const subParts = [];
+      if (cred.username && website) subParts.push(website);
+      if (rel) subParts.push(`used ${rel}`);
+      if (subParts.length) {
         const sub = document.createElement("div");
         sub.className = "sub";
-        sub.textContent = `Last used ${rel}`;
-        row.appendChild(sub);
+        sub.textContent = subParts.join(" · ");
+        body.appendChild(sub);
       }
       menu.appendChild(row);
     }
 
     if (aliases.length) {
-      addHeader("Hide My Email", creds.length > 0);
+      addHeader("Hide My Email", creds.length > 0, creds.length === 0);
       for (const alias of aliases) {
-        const row = addRow(() => fillAlias(alias, anchor));
+        const { row, body } = addRow("@", () => fillAlias(alias, anchor));
         const name = document.createElement("div");
+        name.className = "user";
         name.textContent = alias.address;
-        row.appendChild(name);
+        body.appendChild(name);
         if (alias.label) {
           const sub = document.createElement("div");
           sub.className = "sub";
           sub.textContent = alias.label;
-          row.appendChild(sub);
+          body.appendChild(sub);
         }
         menu.appendChild(row);
       }
@@ -445,6 +558,7 @@
     shadow.appendChild(menu);
     (document.body || document.documentElement).appendChild(host);
     menuHost = host;
+    menuAnchor = anchor;
     // Detect page-script attempts to restyle or reposition the host element (clickjacking).
     menuHostObserver = new MutationObserver(() => {
       menuTampered = true;
@@ -516,6 +630,11 @@
     };
     field.addEventListener("focus", open);
     field.addEventListener("click", open);
+    field.addEventListener("blur", (e) => {
+      if (menuAnchor === field && e.relatedTarget !== menuHost) {
+        removeMenu();
+      }
+    });
     field.addEventListener("input", (e) => {
       if (field.__applepwFilled) {
         field.__applepwFilled = false;
@@ -556,7 +675,35 @@
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") removeMenu();
+    if (!menuHost || !menuRows.length) return;
+    if (e.key === "Escape") {
+      removeMenu();
+      return;
+    }
+    if (!e.isTrusted || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    const path = e.composedPath ? e.composedPath() : [e.target];
+    const inAnchorOrMenu = e.target === menuAnchor || path.includes(menuHost);
+    if (!inAnchorOrMenu) return;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      setMenuKeySelection(menuKeySelectedIdx < 0 ? 0 : menuKeySelectedIdx + 1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      setMenuKeySelection(menuKeySelectedIdx <= 0 ? menuRows.length - 1 : menuKeySelectedIdx - 1);
+    } else if (e.key === "Enter" && menuKeySelectedIdx >= 0) {
+      if (!hasTrustedGesture(e) || !isMenuHostUntampered(menuHost)) {
+        removeMenu();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const picked = menuRows[menuKeySelectedIdx];
+      removeMenu();
+      picked.pick();
+    }
   });
 
   window.addEventListener("pagehide", () => {

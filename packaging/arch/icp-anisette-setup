@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Set up a locked-down local rootless Podman Windows-ADI Anisette service on 127.0.0.1:6969.
+#
+# Usage:
+#   icp-anisette-setup [--icloud-dir PATH] [--port PORT] [--rebuild] [--no-start]
+#
+# Builds localhost/icp-anisette-wine from official digest-pinned Debian + pinned
+# Sank6/Anisette-on-Wine, fetches & SHA-256-verifies Microsoft Store iCloud (x64) DLLs
+# (unless --icloud-dir is provided), provisions CoreADI with verified Apple Root CA,
+# installs a rootless Podman Quadlet, and configures ~/.config/icp/config.json.
+set -euo pipefail
+
+ASSETS_DIR="/usr/share/omarchy-icloud-passwords/anisette-podman"
+ICP_BIN="/usr/bin/icp"
+STATE_BASE="${XDG_STATE_HOME:-$HOME/.local/state}/icp-anisette"
+QUADLET_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
+
+ICLOUD_SRC=""
+PORT=6969
+REBUILD=0
+START_SERVICE=1
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --icloud-dir)
+      [ $# -ge 2 ] || { echo "error: --icloud-dir requires a path" >&2; exit 2; }
+      ICLOUD_SRC="$2"
+      shift 2
+      ;;
+    --port)
+      [ $# -ge 2 ] || { echo "error: --port requires a number" >&2; exit 2; }
+      PORT="$2"
+      shift 2
+      ;;
+    --rebuild)
+      REBUILD=1
+      shift
+      ;;
+    --no-start)
+      START_SERVICE=0
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,12p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$EUID" -eq 0 ]; then
+  echo "error: run icp-anisette-setup as your normal desktop user, not root" >&2
+  exit 2
+fi
+
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+  echo "error: --port must be an unprivileged TCP port (1024-65535)" >&2
+  exit 2
+fi
+
+if ! command -v podman >/dev/null 2>&1; then
+  echo "error: podman is required (install with: sudo pacman -S podman)" >&2
+  exit 1
+fi
+
+if [ ! -f "$ASSETS_DIR/Containerfile" ]; then
+  echo "error: missing $ASSETS_DIR/Containerfile (is omarchy-icloud-passwords installed?)" >&2
+  exit 1
+fi
+
+umask 077
+ICLOUD_DIR="$STATE_BASE/icloud"
+WINE_STATE_DIR="$STATE_BASE/state"
+mkdir -p "$STATE_BASE" "$ICLOUD_DIR" "$WINE_STATE_DIR"
+chmod 700 "$STATE_BASE" "$ICLOUD_DIR" "$WINE_STATE_DIR"
+ICLOUD_DIR_REAL="$(realpath -e "$ICLOUD_DIR")"
+WINE_STATE_DIR_REAL="$(realpath -e "$WINE_STATE_DIR")"
+for p in "$ICLOUD_DIR_REAL" "$WINE_STATE_DIR_REAL"; do
+  case "$p" in
+    *:*|*,*|*$'\n'*|*$'\r'*)
+      echo "error: state path contains unsupported Quadlet volume characters (:, comma, or newline): $p" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# 1. Populate verified iCloud x64 DLLs.
+if [ -n "$ICLOUD_SRC" ]; then
+  ICLOUD_SRC_REAL="$(realpath -e "$ICLOUD_SRC")"
+  for dll in CoreFoundation.dll AOSKit.dll CoreADI64.dll; do
+    if [ ! -f "$ICLOUD_SRC_REAL/$dll" ]; then
+      echo "error: $ICLOUD_SRC_REAL is missing $dll" >&2
+      exit 1
+    fi
+  done
+  echo "note: using user-supplied iCloud DLLs from $ICLOUD_SRC_REAL (bypassing Microsoft Store .appx SHA-256 check)"
+  if [ "$ICLOUD_SRC_REAL" != "$ICLOUD_DIR_REAL" ]; then
+    cp -a "$ICLOUD_SRC_REAL/." "$ICLOUD_DIR_REAL/"
+  fi
+elif [ ! -f "$ICLOUD_DIR_REAL/AOSKit.dll" ] || [ ! -f "$ICLOUD_DIR_REAL/CoreADI64.dll" ]; then
+  /usr/bin/python3 -I "$ASSETS_DIR/fetch_icloud_msstore.py" "$ICLOUD_DIR_REAL"
+else
+  echo "using existing verified iCloud DLLs in $ICLOUD_DIR_REAL"
+fi
+
+# 2. Build local digest-pinned rootless Podman image (auto-rebuilds when package assets change).
+BUILD_STAMP_FILE="$STATE_BASE/.image-build.sha256"
+EXPECTED_STAMP="$(sha256sum "$ASSETS_DIR/Containerfile" "$ASSETS_DIR/patch_aoskit_15_11.py" | sha256sum | awk '{print $1}')"
+CURRENT_STAMP="$(cat "$BUILD_STAMP_FILE" 2>/dev/null || true)"
+if [ "$REBUILD" -eq 1 ] || [ "$CURRENT_STAMP" != "$EXPECTED_STAMP" ] || ! podman image exists localhost/icp-anisette-wine:latest; then
+  echo "Building localhost/icp-anisette-wine:latest..."
+  podman build -t localhost/icp-anisette-wine:latest \
+    -f "$ASSETS_DIR/Containerfile" "$ASSETS_DIR"
+  printf '%s\n' "$EXPECTED_STAMP" > "$BUILD_STAMP_FILE"
+else
+  echo "using existing image localhost/icp-anisette-wine:latest (pass --rebuild to force)"
+fi
+
+# 3. Initialize, register Wine RSA CSP, provision CoreADI, and verify with doctor.
+UID_NUM="$(id -u)"
+podman run --rm \
+  --userns=keep-id \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev \
+  --tmpfs "/run/user/${UID_NUM}:rw,nosuid,nodev,mode=0700" \
+  -e "XDG_RUNTIME_DIR=/run/user/${UID_NUM}" \
+  -e "WINEPREFIX=/state/prefix" \
+  -v "$ICLOUD_DIR_REAL:/icloud:ro,Z" \
+  -v "$WINE_STATE_DIR_REAL:/state:rw,Z" \
+  --entrypoint /bin/sh \
+  localhost/icp-anisette-wine:latest -c '
+    set -eu
+    flush_wine() {
+      /usr/lib/wine/wineserver64 -w 2>/dev/null || wineserver -w || true
+    }
+    /usr/bin/python3 -I /opt/anisette-on-wine/anisette-on-wine init --reuse
+    flush_wine
+    /usr/bin/python3 -I /opt/anisette-on-wine/anisette-on-wine configure \
+      --apple-support-dir '\''Z:\icloud'\'' \
+      --internet-services-dir '\''Z:\icloud'\''
+    wine regsvr32 /s rsaenh.dll
+    wine regsvr32 /s dssenh.dll
+    flush_wine
+    /usr/bin/python3 -I /opt/anisette-on-wine/anisette-on-wine provision
+    flush_wine
+    /usr/bin/python3 -I /opt/anisette-on-wine/anisette-on-wine doctor
+    flush_wine
+  '
+
+# 4. Install rootless Podman Quadlet for systemd user auto-start on isolated loopback-only pasta network.
+mkdir -p "$QUADLET_DIR"
+tmp_quadlet="$(mktemp "$QUADLET_DIR/.icp-anisette.XXXXXX")"
+/usr/bin/python3 -I - "$ASSETS_DIR/icp-anisette.container" "$tmp_quadlet" "$PORT" "$ICLOUD_DIR_REAL" "$WINE_STATE_DIR_REAL" <<'PY'
+import pathlib, sys
+tpl_path, out_path, port, icloud_dir, state_dir = sys.argv[1:]
+text = pathlib.Path(tpl_path).read_text(encoding="utf-8")
+text = text.replace("127.0.0.1/6969:6969", f"127.0.0.1/{port}:6969")
+text = text.replace("%h/.local/state/icp-anisette/icloud:/icloud:ro,Z", f"{icloud_dir}:/icloud:ro,Z")
+text = text.replace("%h/.local/state/icp-anisette/state:/state:rw,Z", f"{state_dir}:/state:rw,Z")
+pathlib.Path(out_path).write_text(text, encoding="utf-8")
+PY
+chmod 0644 "$tmp_quadlet"
+mv -f "$tmp_quadlet" "$QUADLET_DIR/icp-anisette.container"
+echo "installed: $QUADLET_DIR/icp-anisette.container (127.0.0.1:${PORT})"
+
+# 5. Persist loopback URL in ~/.config/icp/config.json.
+if [ -x "$ICP_BIN" ]; then
+  "$ICP_BIN" config --anisette-url "http://127.0.0.1:${PORT}" --require-keyring on >/dev/null
+  echo "configured: ${XDG_CONFIG_HOME:-$HOME/.config}/icp/config.json (anisette_url=http://127.0.0.1:${PORT})"
+fi
+
+# 6. Start service and verify /healthz (no curl dependency).
+if [ "$START_SERVICE" -eq 1 ] && command -v systemctl >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+  systemctl --user daemon-reload
+  systemctl --user restart icp-anisette.service
+  ready=0
+  for _ in $(seq 1 20); do
+    if /usr/bin/python3 -I -c 'import sys, urllib.request; r = urllib.request.urlopen(sys.argv[1], timeout=2); sys.exit(0 if r.status == 200 else 1)' "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$ready" -ne 1 ]; then
+    echo "error: icp-anisette.service did not become ready on http://127.0.0.1:${PORT}/healthz" >&2
+    exit 1
+  fi
+  echo "active: icp-anisette.service listening on http://127.0.0.1:${PORT}"
+fi

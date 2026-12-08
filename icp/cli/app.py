@@ -22,19 +22,23 @@ import uuid
 from datetime import datetime, timezone
 
 from . import ui
-from .. import diag, paths
+from .. import clipboard, diag, paths
 from ..auth import grandslam as auth, icloud, session
 from ..auth.anisette import Anisette, AnisetteError
 from ..auth.device import Device
 from ..auth.gsa import GSAClient, GSAError
 from ..auth.session import SessionError
+from ..clipboard import (
+    CLIPBOARD_CLEAR_SECONDS,
+    copy_to_clipboard as _copy_to_clipboard,
+    find_clipboard_binary as _find_clipboard_binary,
+)
 from ..octagon import client as octagon
 from ..octagon.client import OctagonError
 from ..totp import generate as totp_generate
 from ..transport.cloudkit import CloudKitError
 
 ICLOUD_AUTH_TOKEN = "com.apple.gs.icloud.auth"
-CLIPBOARD_CLEAR_SECONDS = 30
 
 
 def _utc(ms: int) -> datetime:
@@ -439,96 +443,6 @@ def _totp_suffix(c) -> str:
 def _printable(s: str) -> str:
     """Strip control/bidi chars so untrusted values cannot inject terminal escape sequences."""
     return ui.sanitize(s)
-
-
-def _find_clipboard_binary(name: str) -> str | None:
-    """Prefer fixed root-owned system binary paths over untrusted PATH entries."""
-    for fixed in (f"/usr/bin/{name}", f"/usr/local/bin/{name}"):
-        if os.path.isfile(fixed) and os.access(fixed, os.X_OK):
-            try:
-                if os.stat(fixed).st_uid == 0:
-                    return fixed
-            except OSError:
-                pass
-    return shutil.which(name)
-
-
-def _schedule_clipboard_clear(clear_cmd: list[str], read_cmd: list[str],
-                              digest_hex: str, delay: int = CLIPBOARD_CLEAR_SECONDS) -> None:
-    """Best-effort clear clipboard after `delay`s if the copied secret is still on it.
-    Passes the expected SHA-256 digest over stdin (never argv) so other local users cannot see it
-    in process listings."""
-    script = (
-        "import hashlib, json, subprocess, sys, time; "
-        "cfg = json.loads(sys.stdin.read()); "
-        "time.sleep(cfg['delay']); "
-        "p = subprocess.run(cfg['read'], capture_output=True, timeout=3); "
-        "h = hashlib.sha256(p.stdout).hexdigest() if p.returncode == 0 else ''; "
-        "h == cfg['digest'] and subprocess.run(cfg['clear'], input=b'', timeout=3)"
-    )
-    payload = json.dumps({
-        "delay": delay,
-        "read": read_cmd,
-        "clear": clear_cmd,
-        "digest": digest_hex,
-    }).encode("utf-8")
-    try:
-        proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", script],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        if proc.stdin is not None:
-            proc.stdin.write(payload)
-            proc.stdin.close()
-    except OSError:
-        pass
-
-
-def _copy_to_clipboard(text: str, *, sensitive: bool = False) -> bool:
-    """Copy `text` to the clipboard safely.
-
-    For sensitive values on Wayland (Omarchy), passes `--sensitive --paste-once` to `/usr/bin/wl-copy`
-    so clipboard managers exclude the secret and it auto-expires after one paste (plus a 30s clear
-    timer if never pasted). X11 `xclip` also receives a 30s auto-clear timer.
-    """
-    payload = text.encode("utf-8")
-    digest_hex = hashlib.sha256(payload).hexdigest()
-    wl_copy = _find_clipboard_binary("wl-copy")
-    if wl_copy:
-        variants = (
-            ([wl_copy, "--sensitive", "--paste-once"], [wl_copy, "--sensitive"], [wl_copy])
-            if sensitive else ([wl_copy],)
-        )
-        for cmd in variants:
-            try:
-                subprocess.run(cmd, input=payload, check=True, timeout=5,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if sensitive:
-                    wl_paste = _find_clipboard_binary("wl-paste")
-                    if wl_paste:
-                        _schedule_clipboard_clear(
-                            [wl_copy, "--clear"], [wl_paste, "--no-newline"], digest_hex
-                        )
-                return True
-            except (OSError, subprocess.SubprocessError):
-                continue
-
-    xclip = _find_clipboard_binary("xclip")
-    if xclip:
-        try:
-            subprocess.run([xclip, "-selection", "clipboard"], input=payload, check=True, timeout=5,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if sensitive:
-                _schedule_clipboard_clear(
-                    [xclip, "-selection", "clipboard"],
-                    [xclip, "-selection", "clipboard", "-o"],
-                    digest_hex,
-                )
-            return True
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return False
 
 
 def _run_tui(store) -> int:

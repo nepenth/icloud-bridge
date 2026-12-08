@@ -533,6 +533,44 @@ class CredentialStore:
                 return c
         return None
 
+    def get_by_id(self, cred_id: str) -> Credential | None:
+        """Return the web login credential with exact `cred_id` (popup-only explicit user copy).
+        Never exposes Wi-Fi PSKs or non-credential keychain items to the browser."""
+        if not isinstance(cred_id, str) or not cred_id:
+            return None
+        c = self._by_id.get(cred_id)
+        if c is None or not _is_credential(c.domain, c.title) or is_wifi_password(c.domain):
+            return None
+        return c
+
+    def search_with_ids(self, query: str, *, limit: int = 50) -> list[tuple[str, Credential]]:
+        """Search stored web credentials by domain/title/username/group (metadata only; Wi-Fi PSKs excluded)."""
+        q = (query or "").strip().lower()[:128]
+        tokens = [t for t in q.split() if t]
+        cap = max(1, min(int(limit), 100))
+        ranked = []
+        for cid, c in zip(self._ids, self._creds):
+            if not _is_credential(c.domain, c.title) or is_wifi_password(c.domain):
+                continue
+            dom = (c.domain or "").lower()
+            title = (c.title or "").lower()
+            user = (c.username or "").lower()
+            grp = (c.group or "").lower()
+            hay = f"{dom} {title} {user} {grp}"
+            if tokens and not all(t in hay for t in tokens):
+                continue
+            if not q:
+                tier = 0
+            elif dom.startswith(q) or title.startswith(q):
+                tier = 0
+            elif q in dom or q in title:
+                tier = 1
+            else:
+                tier = 2
+            ranked.append((tier, -c.recency, title, user, cid, c))
+        ranked.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+        return [(r[4], r[5]) for r in ranked[:cap]]
+
     @classmethod
     def from_items(cls, items) -> "CredentialStore":
         """Build from decrypted keychain item dicts (plist form). Apple `inet` password items use
@@ -641,7 +679,8 @@ def handle(request: dict, store: CredentialStore, aliases: list | None = None) -
         return {"ok": False, "error": "invalid request"}
     cmd = request.get("cmd")
     if cmd == "ping":
-        return {"ok": True, "count": len(store)}
+        active_aliases = [a for a in (aliases or []) if getattr(a, "is_active", True)]
+        return {"ok": True, "count": len(store), "alias_count": len(active_aliases)}
     if cmd == "match":
         domain = request.get("domain", "")
         if not _valid_page_domain(domain):
@@ -653,6 +692,32 @@ def handle(request: dict, store: CredentialStore, aliases: list | None = None) -
             "credentials": [c.picker_dict(cid) for cid, c in matched_creds],
             "aliases": [a.public_dict() for a in matched_aliases],
         }
+    if cmd == "search":
+        query = request.get("query", "")
+        if not isinstance(query, str) or len(query) > 128:
+            return {"ok": False, "error": "invalid search query"}
+        raw_limit = request.get("limit", 50)
+        limit = raw_limit if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 50
+        found = store.search_with_ids(query, limit=limit)
+        return {"ok": True, "credentials": [c.picker_dict(cid) for cid, c in found]}
+    if cmd == "hme_list":
+        query = request.get("query", "")
+        if not isinstance(query, str) or len(query) > 128:
+            return {"ok": False, "error": "invalid search query"}
+        q = query.strip().lower()
+        raw_limit = request.get("limit", 50)
+        limit = max(1, min(raw_limit if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 50, 100))
+        out = []
+        for a in (aliases or []):
+            if not getattr(a, "is_active", True):
+                continue
+            pub = a.public_dict()
+            if q and q not in f"{pub.get('address', '')} {pub.get('label', '')} {pub.get('domain', '')}".lower():
+                continue
+            out.append(pub)
+            if len(out) >= limit:
+                break
+        return {"ok": True, "aliases": out}
     if cmd == "get_credential":
         domain = request.get("domain", "")
         cred_id = request.get("id", "")
@@ -662,6 +727,18 @@ def handle(request: dict, store: CredentialStore, aliases: list | None = None) -
         if cred is None:
             return {"ok": False, "error": "credential not found for domain"}
         return {"ok": True, "credential": cred.secret_dict(cred_id)}
+    if cmd == "copy_password":
+        from .. import clipboard
+        cred_id = request.get("id", "")
+        if not isinstance(cred_id, str) or not cred_id:
+            return {"ok": False, "error": "invalid request"}
+        cred = store.get_by_id(cred_id)
+        if cred is None:
+            return {"ok": False, "error": "credential not found"}
+        if not clipboard.copy_to_clipboard(cred.password, sensitive=True):
+            return {"ok": False, "error": "clipboard copy failed (install wl-clipboard or xclip)"}
+        # Never return the plaintext password over native messaging when copying to clipboard.
+        return {"ok": True, "copied": True, "clear_seconds": clipboard.CLIPBOARD_CLEAR_SECONDS}
     if cmd == "totp":
         domain = request.get("domain", "")
         cred_id = request.get("id", "")
@@ -672,6 +749,23 @@ def handle(request: dict, store: CredentialStore, aliases: list | None = None) -
             code = totp_codes.generate(cred.totp)
             if code:
                 return {"ok": True, "totp": code}
+        return {"ok": False, "error": "no code for that login"}
+    if cmd == "copy_totp":
+        from .. import clipboard
+        cred_id = request.get("id", "")
+        if not isinstance(cred_id, str) or not cred_id:
+            return {"ok": False, "error": "invalid request"}
+        cred = store.get_by_id(cred_id)
+        if cred is not None and cred.totp:
+            code = totp_codes.generate(cred.totp)
+            if code:
+                copied = clipboard.copy_to_clipboard(code["code"], sensitive=True)
+                return {
+                    "ok": True,
+                    "copied": copied,
+                    "clear_seconds": clipboard.CLIPBOARD_CLEAR_SECONDS if copied else 0,
+                    "totp": code,
+                }
         return {"ok": False, "error": "no code for that login"}
     return {"ok": False, "error": "unknown command"}
 

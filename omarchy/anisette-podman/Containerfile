@@ -1,0 +1,57 @@
+# Stage 1: Cross-compile anisette-helper.exe from pinned Sank6/Anisette-on-Wine commit
+FROM docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      cmake \
+      g++-mingw-w64-x86-64-posix \
+      git \
+      make \
+      openssl \
+      python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN git init \
+    && git remote add origin https://github.com/Sank6/Anisette-on-Wine.git \
+    && git fetch --depth 1 origin cfb858ce36e6c6a17e7230c89146deb4ff71a417 \
+    && git checkout --detach FETCH_HEAD
+
+COPY patch_aoskit_15_11.py /tmp/patch_aoskit_15_11.py
+RUN python3 /tmp/patch_aoskit_15_11.py && rm -f /tmp/patch_aoskit_15_11.py
+RUN python3 ./anisette-on-wine build-helper \
+    && test -f /src/bin/anisette-helper.exe
+
+RUN python3 -c 'import hashlib, urllib.request; d = urllib.request.urlopen("https://www.apple.com/appleca/AppleIncRootCertificate.cer", timeout=30).read(); assert hashlib.sha256(d).hexdigest() == "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"; open("/tmp/AppleIncRootCertificate.cer", "wb").write(d)' \
+    && openssl x509 -inform DER -in /tmp/AppleIncRootCertificate.cer -out /tmp/apple-root-ca.crt
+
+# Stage 2: Minimal runtime (no compiler, no git, no PyPI deps)
+FROM docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ANISETTE_ON_WINE_HOME=/state \
+    HOME=/state \
+    WINEDEBUG=-all \
+    WINEDLLOVERRIDES="mscoree,mshtml=" \
+    WINEARCH=win64 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      python3 \
+      wine \
+      wine64 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /tmp/apple-root-ca.crt /usr/local/share/ca-certificates/apple-root-ca.crt
+RUN update-ca-certificates
+
+WORKDIR /opt/anisette-on-wine
+COPY --from=builder /src/anisette-on-wine /opt/anisette-on-wine/anisette-on-wine
+COPY --from=builder /src/src /opt/anisette-on-wine/src
+COPY --from=builder /src/bin/anisette-helper.exe /opt/anisette-on-wine/bin/anisette-helper.exe
+RUN chmod 755 /opt/anisette-on-wine/anisette-on-wine /opt/anisette-on-wine/bin/anisette-helper.exe
+
+ENTRYPOINT ["/usr/bin/python3", "-I", "/opt/anisette-on-wine/anisette-on-wine"]
+CMD ["serve", "--host", "127.0.0.1", "--port", "6969"]

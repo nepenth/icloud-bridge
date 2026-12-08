@@ -27,10 +27,12 @@ function parseHttpsOrigin(urlStr) {
   }
 }
 
-function isExtensionPage(sender) {
+function isPopupPage(sender) {
   if (!sender || sender.id !== chrome.runtime.id || sender.tab) return false;
-  const base = chrome.runtime.getURL("");
-  return typeof sender.url === "string" && sender.url.startsWith(base);
+  const popupUrl = chrome.runtime.getURL("popup.html");
+  return typeof sender.url === "string" && (
+    sender.url === popupUrl || sender.url.startsWith(`${popupUrl}?`) || sender.url.startsWith(`${popupUrl}#`)
+  );
 }
 
 function isTopLevelContentScript(sender) {
@@ -58,10 +60,21 @@ async function handleMessage(message, sender) {
     return { ok: false, error: "invalid message" };
   }
 
-  // Extension popup (browser chrome): allowed ping + tab-bound match/get_credential/totp.
-  if (isExtensionPage(sender)) {
+  // Extension popup (browser chrome only): never reachable from web pages or content scripts.
+  if (isPopupPage(sender)) {
     if (message.cmd === "ping") {
       return nativeRequest({ cmd: "ping" });
+    }
+    if (message.cmd === "search" || message.cmd === "hme_list") {
+      const query = typeof message.query === "string" ? message.query.slice(0, 128) : "";
+      const limit = Number.isInteger(message.limit) ? Math.max(1, Math.min(message.limit, 100)) : 50;
+      return nativeRequest({ cmd: message.cmd, query, limit });
+    }
+    if (message.cmd === "copy_password" || message.cmd === "copy_totp") {
+      if (typeof message.id !== "string" || !message.id) {
+        return { ok: false, error: "missing credential id" };
+      }
+      return nativeRequest({ cmd: message.cmd, id: message.id });
     }
     if (message.cmd === "match" || message.cmd === "get_credential" || message.cmd === "totp") {
       const origin = await getTabHttpsOrigin(message.tabId);

@@ -9,6 +9,7 @@ import json
 import plistlib
 import struct
 import unittest
+from unittest import mock
 
 from icp.hme.client import HmeAlias
 from icp.vault import host
@@ -210,7 +211,10 @@ class DispatchTests(unittest.TestCase):
         self.store = CredentialStore([Credential("example.com", "alice", "pw1")])
 
     def test_ping(self):
-        self.assertEqual(host.handle({"cmd": "ping"}, self.store), {"ok": True, "count": 1})
+        self.assertEqual(
+            host.handle({"cmd": "ping"}, self.store),
+            {"ok": True, "count": 1, "alias_count": 0},
+        )
 
     def test_match(self):
         r = host.handle({"cmd": "match", "domain": "https://example.com"}, self.store)
@@ -267,6 +271,75 @@ class DispatchTests(unittest.TestCase):
 
     def test_unknown_cmd(self):
         self.assertFalse(host.handle({"cmd": "frobnicate"}, self.store)["ok"])
+
+    def test_search_returns_metadata_only_and_copy_commands_fetch_on_demand(self):
+        totp_uri = "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&issuer=Example"
+        store = CredentialStore([
+            Credential("example.com", "alice", "s3cr3t!", title="Example", notes="private-note",
+                       totp=totp_uri),
+            Credential("other.org", "bob", "hunter2", title="Other"),
+        ])
+        r = host.handle({"cmd": "search", "query": "exam"}, store)
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(r["credentials"]), 1)
+        meta = r["credentials"][0]
+        self.assertEqual(meta["username"], "alice")
+        self.assertNotIn("password", meta)
+        self.assertNotIn("notes", meta)
+        self.assertNotIn("totp", meta)
+        self.assertTrue(meta["has_totp"])
+
+        with mock.patch("icp.clipboard.copy_to_clipboard", return_value=True) as copy_mock:
+            pw = host.handle({"cmd": "copy_password", "id": meta["id"]}, store)
+            self.assertEqual(pw, {"ok": True, "copied": True, "clear_seconds": 30})
+            self.assertNotIn("password", pw)
+            self.assertNotIn("notes", pw)
+            copy_mock.assert_called_once_with("s3cr3t!", sensitive=True)
+
+            copy_mock.reset_mock()
+            code = host.handle({"cmd": "copy_totp", "id": meta["id"]}, store)
+            self.assertTrue(code["ok"])
+            self.assertTrue(code["copied"])
+            self.assertEqual(len(code["totp"]["code"]), 6)
+            copy_mock.assert_called_once_with(code["totp"]["code"], sensitive=True)
+
+        with mock.patch("icp.clipboard.copy_to_clipboard", return_value=False):
+            fail = host.handle({"cmd": "copy_password", "id": meta["id"]}, store)
+            self.assertFalse(fail["ok"])
+
+        self.assertFalse(host.handle({"cmd": "copy_password", "id": "nonexistent"}, store)["ok"])
+        self.assertFalse(host.handle({"cmd": "search", "query": "a" * 200}, store)["ok"])
+
+    def test_wifi_passwords_excluded_from_search_and_copy(self):
+        store = CredentialStore.from_items([
+            {"svce": "AirPort", "acct": "Home-WiFi", "v_Data": b"wifi-secret", "labl": "Home-WiFi"},
+            {"srvr": "example.com", "acct": "alice", "v_Data": b"web-secret", "labl": "Example"},
+        ])
+        res = host.handle({"cmd": "search", "query": ""}, store)
+        self.assertTrue(res["ok"])
+        self.assertEqual([c["username"] for c in res["credentials"]], ["alice"])
+        self.assertEqual(host.handle({"cmd": "search", "query": "Home-WiFi"}, store)["credentials"], [])
+        # Even if a caller guesses the Wi-Fi item's opaque ID, get_by_id/copy_password refuses it.
+        wifi_id = store._ids[0]
+        self.assertIsNone(store.get_by_id(wifi_id))
+        with mock.patch("icp.clipboard.copy_to_clipboard", return_value=True) as copy_mock:
+            r = host.handle({"cmd": "copy_password", "id": wifi_id}, store)
+            self.assertFalse(r["ok"])
+            copy_mock.assert_not_called()
+
+    def test_hme_list_filters_active_aliases(self):
+        aliases = [
+            _alias("claude.ai"),
+            HmeAlias(anonymous_id="a2", address="off@icloud.com", label="Off", note="",
+                     forward_to="me@example.com", is_active=False, domain="off.example",
+                     created_at=0.0),
+        ]
+        r = host.handle({"cmd": "hme_list", "query": "claude"}, self.store, aliases)
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(r["aliases"]), 1)
+        self.assertEqual(r["aliases"][0]["address"], "quiet-otter@icloud.com")
+        r_all = host.handle({"cmd": "hme_list", "query": ""}, self.store, aliases)
+        self.assertEqual(len(r_all["aliases"]), 1)  # inactive excluded
 
     def test_serve_loop_processes_until_eof(self):
         msgs = self._stream([{"cmd": "ping"}, {"cmd": "match", "domain": "example.com"}])

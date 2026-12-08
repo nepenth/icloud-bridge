@@ -1,0 +1,27 @@
+[Unit]
+Description=Local Windows-ADI Anisette server (rootless Podman, loopback-only)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=icp-anisette
+Image=localhost/icp-anisette-wine:latest
+Exec=serve --host 127.0.0.1 --port 6969
+Network=pasta:--host-lo-to-ns-lo,-T,none,-U,none,-t,127.0.0.1/6969:6969
+UserNS=keep-id
+DropCapability=ALL
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev
+Tmpfs=/run/user/%U:rw,nosuid,nodev,mode=0700
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Volume=%h/.local/state/icp-anisette/icloud:/icloud:ro,Z
+Volume=%h/.local/state/icp-anisette/state:/state:rw,Z
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

@@ -24,6 +24,7 @@ depends=(
   'xdg-terminal-exec'
 )
 optdepends=(
+  'podman: local rootless Windows-ADI Anisette server via icp-anisette-setup'
   'google-chrome: Chrome browser autofill via pre-registered native messaging host'
   'chromium: Chromium browser autofill via pre-registered native messaging host'
   'xclip: clipboard fallback on X11 sessions'
@@ -33,11 +34,12 @@ source=(
   'icp'
   'icp-host'
   'icp-omarchy-setup'
+  'icp-anisette-setup'
   'icloud-passwords.desktop'
   'icp-sync.service'
   'icp-sync.timer'
 )
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
   local lib_dir="${pkgdir}/usr/lib/${pkgname}"
@@ -53,10 +55,11 @@ package() {
     install -Dm644 "${_repo_root}/${rel}" "${lib_dir}/${rel}"
   done
 
-  # 2. Install isolated CLI, NativeMessagingHost, and per-user Omarchy setup launchers.
+  # 2. Install isolated CLI, NativeMessagingHost, and per-user Omarchy/Anisette setup launchers.
   install -Dm755 "${srcdir}/icp" "${pkgdir}/usr/bin/icp"
   install -Dm755 "${srcdir}/icp-host" "${lib_dir}/icp-host"
   install -Dm755 "${srcdir}/icp-omarchy-setup" "${pkgdir}/usr/bin/icp-omarchy-setup"
+  install -Dm755 "${srcdir}/icp-anisette-setup" "${pkgdir}/usr/bin/icp-anisette-setup"
 
   # 3. Install hardened browser extension under a fixed root-owned path for path-derived ID stability.
   (
@@ -88,9 +91,16 @@ qml = (
   chmod 0644 "${share_dir}/plugin/manifest.json" "${share_dir}/plugin/BarWidget.qml"
   install -Dm644 "${_repo_root}/omarchy/plugin/KeychainIcon.qml" "${share_dir}/plugin/KeychainIcon.qml"
   install -Dm644 "${_repo_root}/omarchy/plugin/i18n/en.json" "${share_dir}/plugin/i18n/en.json"
-  install -Dm644 \
-    "${_repo_root}/omarchy/systemd/icp-anisette.service" \
-    "${share_dir}/systemd/icp-anisette.service.template"
+
+  # 4b. Install rootless Podman Anisette builder assets (no Apple binaries redistributed).
+  install -Dm644 "${_repo_root}/omarchy/anisette-podman/Containerfile" \
+    "${share_dir}/anisette-podman/Containerfile"
+  install -Dm644 "${_repo_root}/omarchy/anisette-podman/patch_aoskit_15_11.py" \
+    "${share_dir}/anisette-podman/patch_aoskit_15_11.py"
+  install -Dm755 "${_repo_root}/omarchy/anisette-podman/fetch_icloud_msstore.py" \
+    "${share_dir}/anisette-podman/fetch_icloud_msstore.py"
+  install -Dm644 "${_repo_root}/omarchy/anisette-podman/icp-anisette.container" \
+    "${share_dir}/anisette-podman/icp-anisette.container"
 
   # 5. Install floating TUI desktop entry, hicolor app icons, and systemd user units.
   install -Dm644 "${srcdir}/icloud-passwords.desktop" "${pkgdir}/usr/share/applications/icloud-passwords.desktop"

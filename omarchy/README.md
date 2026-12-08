@@ -10,6 +10,7 @@ The `arch=('any')` package `omarchy-icloud-passwords` uses Arch's native system 
 |---|---|
 | `/usr/bin/icp` | Isolated Python (`-I`) CLI launcher with `PYTHON*` env vars scrubbed |
 | `/usr/bin/icp-omarchy-setup` | Idempotent per-user setup & upgrade helper (config, bar widget, user timer, extra browsers) |
+| `/usr/bin/icp-anisette-setup` | Rootless Podman Windows-ADI Anisette builder & loopback-only Quadlet installer |
 | `/usr/lib/omarchy-icloud-passwords/` | Hardened `icp` package + isolated `icp-host` NativeMessagingHost launcher |
 | `/etc/opt/chrome/native-messaging-hosts/org.icp.native.json` | Root-owned Chrome host manifest wired to the path-derived Extension ID (`gokleeciecmjoffdhnebkincgpfjeggp`) |
 | `/etc/chromium/native-messaging-hosts/org.icp.native.json` | Root-owned Chromium host manifest wired to the same path-derived Extension ID |
@@ -53,14 +54,16 @@ icp-omarchy-setup --enable-bar-widget
 3. Click **Load unpacked** and select `/usr/share/omarchy-icloud-passwords/extension`.
 4. Chrome automatically derives the deterministic path-based Extension ID `gokleeciecmjoffdhnebkincgpfjeggp`, which is already authorized in `/etc/opt/chrome/native-messaging-hosts/org.icp.native.json` (no manual ID copy-pasting needed).
 
-### 5. Configure a Local Windows-ADI Anisette Server & Sign In
+### 5. Set Up the Local Rootless Podman Anisette Service & Sign In
 > [!IMPORTANT]
-> As of late 2026, Apple rejects Android-APK Anisette providers (`Dadoum/anisette-v3-server` / `omnisette-server`) that advertise macOS client info, and `anisette-v3-server` disables TLS verification during provisioning. For that reason, `omarchy-icloud-passwords` does **not** bundle `anisette-v3-server`.
-
-Run a local Windows-ADI Anisette server on loopback (e.g., [`Sank6/Anisette-on-Wine`](https://github.com/Sank6/Anisette-on-Wine) bound to `127.0.0.1:6969`), then point `icp` at it and sign in once:
+> As of late 2026, Apple rejects Android-APK Anisette providers (`Dadoum/anisette-v3-server` / `omnisette-server`) that advertise macOS client info, and `anisette-v3-server` disables TLS verification during provisioning.
+>
+> `omarchy-icloud-passwords` does **not** redistribute `Sank6/Anisette-on-Wine` or any Apple/Microsoft binaries. Instead, `icp-anisette-setup` compiles a local image on your own machine for personal use from digest-pinned `debian:trixie-slim` + pinned `Sank6/Anisette-on-Wine`, fetches & SHA-256-verifies official Microsoft Store iCloud (x64) DLLs directly from Microsoft's Delivery Optimization CDN, provisions CoreADI with Apple's SHA-256-verified Root CA, and installs a rootless Podman Quadlet (`127.0.0.1:6969`) in its own isolated `pasta` network namespace (`--host-lo-to-ns-lo,-T,none,-U,none`) — zero Wine packages on your host and zero host-network exposure.
+>
+> Password and 2FA copies from both the CLI TUI and the Chrome extension popup execute directly in the native host via `/usr/bin/wl-copy --sensitive --paste-once` with a detached 30-second SHA-256 auto-clear timer (passwords are excluded from clipboard managers and never returned to extension popup JavaScript during copy).
 
 ```bash
-icp config --anisette-url http://127.0.0.1:6969
+icp-anisette-setup
 icp login
 ```
 
