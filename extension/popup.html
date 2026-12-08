@@ -137,11 +137,12 @@
       background: transparent;
       color: var(--muted);
       font: inherit;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 500;
-      padding: 5px 8px;
+      padding: 5px 4px;
       border-radius: 6px;
       cursor: pointer;
+      white-space: nowrap;
       transition: background 120ms ease, color 120ms ease;
     }
     .tab:hover {
@@ -293,6 +294,28 @@
       color: var(--muted);
       font-variant-numeric: tabular-nums;
     }
+
+    .bm-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 10px 8px;
+      margin-bottom: 4px;
+      border-bottom: 1px solid var(--line);
+    }
+    .bm-bar-note {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .bm-folder-hdr {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 8px 10px 3px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
   </style>
 </head>
 <body>
@@ -306,13 +329,14 @@
 
   <div class="controls">
     <div class="search-wrap">
-      <input id="search" type="search" placeholder="Search all logins or aliases..." autocomplete="off" spellcheck="false">
+      <input id="search" type="search" placeholder="Search logins, aliases, or bookmarks..." autocomplete="off" spellcheck="false">
       <button id="clear-search" type="button" title="Clear search">&times;</button>
     </div>
     <div class="tabs" role="tablist">
       <button class="tab active" id="tab-site" type="button" role="tab" aria-selected="true">This Site</button>
-      <button class="tab" id="tab-all" type="button" role="tab" aria-selected="false">All Logins</button>
-      <button class="tab" id="tab-hme" type="button" role="tab" aria-selected="false">Hide My Email</button>
+      <button class="tab" id="tab-all" type="button" role="tab" aria-selected="false">Logins</button>
+      <button class="tab" id="tab-hme" type="button" role="tab" aria-selected="false">Aliases</button>
+      <button class="tab" id="tab-bm" type="button" role="tab" aria-selected="false">Bookmarks</button>
     </div>
   </div>
 

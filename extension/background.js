@@ -62,12 +62,13 @@ async function handleMessage(message, sender) {
 
   // Extension popup (browser chrome only): never reachable from web pages or content scripts.
   if (isPopupPage(sender)) {
-    if (message.cmd === "ping") {
-      return nativeRequest({ cmd: "ping" });
+    if (message.cmd === "ping" || message.cmd === "bookmarks_tree") {
+      return nativeRequest({ cmd: message.cmd });
     }
-    if (message.cmd === "search" || message.cmd === "hme_list") {
+    if (message.cmd === "search" || message.cmd === "hme_list" || message.cmd === "bookmarks_search") {
       const query = typeof message.query === "string" ? message.query.slice(0, 128) : "";
-      const limit = Number.isInteger(message.limit) ? Math.max(1, Math.min(message.limit, 100)) : 50;
+      const maxLim = message.cmd === "bookmarks_search" ? 200 : 100;
+      const limit = Number.isInteger(message.limit) ? Math.max(1, Math.min(message.limit, maxLim)) : 50;
       return nativeRequest({ cmd: message.cmd, query, limit });
     }
     if (message.cmd === "copy_password" || message.cmd === "copy_totp") {

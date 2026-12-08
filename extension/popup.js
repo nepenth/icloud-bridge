@@ -7,11 +7,19 @@ const clearSearchEl = document.getElementById("clear-search");
 const tabSiteEl = document.getElementById("tab-site");
 const tabAllEl = document.getElementById("tab-all");
 const tabHmeEl = document.getElementById("tab-hme");
+const tabBmEl = document.getElementById("tab-bm");
+
+const MANAGED_BOOKMARK_FOLDER = "iCloud Bookmarks";
+const MANAGED_BOOKMARK_STORAGE_KEY = "icpManagedBookmarkFolderId";
+const RESERVED_ROOT_IDS = new Set(["0", "1", "2", "3"]);
+const RESERVED_ROOT_TYPES = new Set(["bookmarks-bar", "other", "mobile", "managed"]);
+const MAX_BOOKMARK_DEPTH = 32;
 
 let activeTab = null;
 let siteCreds = [];
 let siteAliases = [];
-let currentView = "site"; // "site" | "all" | "hme"
+let currentView = "site"; // "site" | "all" | "hme" | "bm"
+let mirrorInFlight = false;
 let searchTimer = null;
 let toastTimer = null;
 let activeTotpTimers = [];
@@ -316,8 +324,272 @@ function renderAliases(aliases) {
   }
 }
 
+function isSafeHttpUrl(urlStr) {
+  if (typeof urlStr !== "string" || !urlStr) return false;
+  try {
+    const u = new URL(urlStr);
+    return (u.protocol === "https:" || u.protocol === "http:") && Boolean(u.hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
+function requestBookmarksPermission() {
+  return new Promise((resolve) => {
+    if (!chrome.permissions || !chrome.permissions.request) {
+      return resolve(Boolean(chrome.bookmarks));
+    }
+    chrome.permissions.request({ permissions: ["bookmarks"] }, (granted) => {
+      resolve(Boolean(granted) && !chrome.runtime.lastError);
+    });
+  });
+}
+
+function bmCall(fn, ...args) {
+  return new Promise((resolve, reject) => {
+    fn(...args, (res) => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve(res);
+    });
+  });
+}
+
+function storageGet(key) {
+  return new Promise((resolve) => {
+    if (!chrome.storage || !chrome.storage.local) return resolve(null);
+    chrome.storage.local.get([key], (res) => {
+      if (chrome.runtime.lastError || !res) return resolve(null);
+      resolve(res[key] ?? null);
+    });
+  });
+}
+
+function storageSet(obj) {
+  return new Promise((resolve, reject) => {
+    if (!chrome.storage || !chrome.storage.local) return reject(new Error("storage unavailable"));
+    chrome.storage.local.set(obj, () => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve();
+    });
+  });
+}
+
+async function resolveVerifiedManagedFolder(allowedParentIds) {
+  const storedId = await storageGet(MANAGED_BOOKMARK_STORAGE_KEY);
+  if (typeof storedId !== "string" || !storedId || RESERVED_ROOT_IDS.has(storedId)) {
+    return null;
+  }
+  try {
+    const found = await bmCall(chrome.bookmarks.get, storedId);
+    const node = found && found[0];
+    if (
+      !node ||
+      node.url ||
+      RESERVED_ROOT_IDS.has(node.id) ||
+      (node.folderType && RESERVED_ROOT_TYPES.has(node.folderType)) ||
+      node.title !== MANAGED_BOOKMARK_FOLDER ||
+      !allowedParentIds.has(node.parentId)
+    ) {
+      return null;
+    }
+    return node;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function mirrorBookmarksToChrome(btn) {
+  if (mirrorInFlight) return;
+  mirrorInFlight = true;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Mirroring...";
+  try {
+    const granted = await requestBookmarksPermission();
+    if (!granted || !chrome.bookmarks) {
+      showToast("Bookmark permission denied");
+      return;
+    }
+    const resp = await send({ cmd: "bookmarks_tree" });
+    if (!resp.ok || !Array.isArray(resp.tree)) {
+      showToast(resp.error || "Unable to load iCloud bookmarks");
+      return;
+    }
+    const roots = await bmCall(chrome.bookmarks.getTree);
+    const rootChildren = (roots && roots[0] && roots[0].children) || [];
+    const bar = rootChildren.find((n) => n.folderType === "bookmarks-bar" || n.id === "1") || rootChildren[0];
+    const other = rootChildren.find((n) => n.folderType === "other" || n.id === "2");
+    if (!bar) {
+      showToast("Chrome Bookmarks Bar unavailable");
+      return;
+    }
+    const allowedParentIds = new Set([bar.id, other && other.id].filter(Boolean));
+
+    // Only ever reuse a folder ID previously created and persisted by this extension;
+    // never adopt a pre-existing user folder that merely shares the title.
+    let target = await resolveVerifiedManagedFolder(allowedParentIds);
+    const isEmptySnapshot = !resp.bookmark_count;
+    if (!target) {
+      if (isEmptySnapshot) {
+        showToast("No iCloud bookmarks to mirror");
+        return;
+      }
+      target = await bmCall(chrome.bookmarks.create, { parentId: bar.id, title: MANAGED_BOOKMARK_FOLDER });
+      await storageSet({ [MANAGED_BOOKMARK_STORAGE_KEY]: target.id });
+    }
+
+    // Re-verify the managed folder immediately before clearing its children, and verify each
+    // child's current parentId right before deletion so a moved item is never removed.
+    const verifiedTarget = await resolveVerifiedManagedFolder(allowedParentIds);
+    if (!verifiedTarget || verifiedTarget.id !== target.id) {
+      showToast("Managed folder changed during mirror; aborted");
+      return;
+    }
+    const existingChildren = await bmCall(chrome.bookmarks.getChildren, verifiedTarget.id);
+    for (const ch of existingChildren) {
+      let fresh = null;
+      try {
+        const res = await bmCall(chrome.bookmarks.get, ch.id);
+        fresh = res && res[0];
+      } catch (_) {
+        continue;
+      }
+      if (!fresh || fresh.parentId !== verifiedTarget.id) continue;
+      if (fresh.url) await bmCall(chrome.bookmarks.remove, fresh.id);
+      else await bmCall(chrome.bookmarks.removeTree, fresh.id);
+    }
+
+    let created = 0;
+    async function populate(parentId, nodes, depth) {
+      if (depth > MAX_BOOKMARK_DEPTH) return;
+      for (const node of nodes) {
+        if (!node || typeof node !== "object") continue;
+        if (node.kind === "folder") {
+          const kids = Array.isArray(node.children) ? node.children : [];
+          if (!kids.length) continue;
+          const folder = await bmCall(chrome.bookmarks.create, {
+            parentId,
+            title: String(node.title || "Folder").slice(0, 256),
+          });
+          await populate(folder.id, kids, depth + 1);
+        } else if (node.kind === "bookmark" && isSafeHttpUrl(node.url)) {
+          await bmCall(chrome.bookmarks.create, {
+            parentId,
+            title: String(node.title || node.url).slice(0, 512),
+            url: node.url,
+          });
+          created += 1;
+        }
+      }
+    }
+
+    if (!isEmptySnapshot) {
+      await populate(verifiedTarget.id, resp.tree, 0);
+    }
+    flashButton(btn, created ? `Mirrored (${created})` : "Cleared", true);
+    showToast(
+      created
+        ? `Mirrored ${created} bookmarks into "${MANAGED_BOOKMARK_FOLDER}"`
+        : `Cleared "${MANAGED_BOOKMARK_FOLDER}" (0 iCloud bookmarks)`
+    );
+  } catch (e) {
+    showToast(`Mirror failed: ${e.message || e}`);
+  } finally {
+    mirrorInFlight = false;
+    btn.disabled = false;
+    if (btn.textContent === "Mirroring...") btn.textContent = orig;
+  }
+}
+
+function makeBookmarkCard(b) {
+  const card = document.createElement("div");
+  card.className = "cred";
+
+  const mainRow = document.createElement("div");
+  mainRow.className = "cred-main";
+
+  const avatar = document.createElement("div");
+  avatar.className = "avatar";
+  avatar.textContent = (b.title || b.url || "*").trim().charAt(0) || "*";
+
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  const u = document.createElement("div");
+  u.className = "u";
+  u.textContent = b.title || b.url;
+  const d = document.createElement("div");
+  d.className = "d";
+  let host = b.url || "";
+  try { host = new URL(b.url).hostname; } catch (_) {}
+  d.textContent = b.folder ? `${host} · ${b.folder}` : host;
+  meta.append(u, d);
+  mainRow.append(avatar, meta);
+
+  card.addEventListener("click", () => {
+    if (isSafeHttpUrl(b.url)) {
+      chrome.tabs.create({ url: b.url });
+      window.close();
+    }
+  });
+
+  card.append(mainRow);
+  return card;
+}
+
+function renderBookmarks(bookmarks, { hasAny }) {
+  clearTotpTimers();
+  listEl.replaceChildren();
+
+  const bar = document.createElement("div");
+  bar.className = "bm-bar";
+  const note = document.createElement("span");
+  note.className = "bm-bar-note";
+  note.textContent = `Read-only mirror → "${MANAGED_BOOKMARK_FOLDER}"`;
+  const mirrorBtn = makeActionButton(
+    "Mirror to Chrome",
+    `Copy iCloud Safari bookmarks into a dedicated "${MANAGED_BOOKMARK_FOLDER}" folder in Chrome`,
+    "primary",
+    (btn) => mirrorBookmarksToChrome(btn)
+  );
+  if (!hasAny) {
+    mirrorBtn.disabled = true;
+    storageGet(MANAGED_BOOKMARK_STORAGE_KEY).then((id) => {
+      if (typeof id === "string" && id) mirrorBtn.disabled = false;
+    });
+  }
+  bar.append(note, mirrorBtn);
+  listEl.appendChild(bar);
+
+  if (!bookmarks.length) {
+    const div = document.createElement("div");
+    div.className = "empty";
+    div.textContent = hasAny
+      ? "No matching bookmarks found."
+      : "No cached Safari bookmarks yet. Run `icp bookmarks --sync` (or `icp sync`).";
+    listEl.appendChild(div);
+    return;
+  }
+
+  let lastFolder = null;
+  for (const b of bookmarks) {
+    if (b.folder && b.folder !== lastFolder) {
+      const hdr = document.createElement("div");
+      hdr.className = "bm-folder-hdr";
+      hdr.textContent = b.folder;
+      listEl.appendChild(hdr);
+      lastFolder = b.folder;
+    }
+    listEl.appendChild(makeBookmarkCard(b));
+  }
+}
+
 function updateTabButtons() {
-  for (const [el, name] of [[tabSiteEl, "site"], [tabAllEl, "all"], [tabHmeEl, "hme"]]) {
+  for (const [el, name] of [
+    [tabSiteEl, "site"],
+    [tabAllEl, "all"],
+    [tabHmeEl, "hme"],
+    [tabBmEl, "bm"],
+  ]) {
     const active = currentView === name;
     el.classList.toggle("active", active);
     el.setAttribute("aria-selected", active ? "true" : "false");
@@ -329,6 +601,25 @@ async function refreshView() {
   updateTabButtons();
   const query = searchEl.value.trim();
   clearSearchEl.classList.toggle("visible", query.length > 0);
+
+  if (currentView === "bm") {
+    const resp = await send({ cmd: "bookmarks_search", query, limit: 200 });
+    if (seq !== renderSeq) return;
+    if (!resp.ok) {
+      setStatus(resp.error || "Unable to load Safari bookmarks.", true);
+      renderEmpty("Could not load Safari bookmarks.");
+      return;
+    }
+    const bms = resp.bookmarks || [];
+    setStatus(
+      query
+        ? `${bms.length} matching ${bms.length === 1 ? "bookmark" : "bookmarks"}`
+        : `${bms.length} Safari ${bms.length === 1 ? "bookmark" : "bookmarks"}`,
+      false
+    );
+    renderBookmarks(bms, { hasAny: bms.length > 0 || query.length > 0 });
+    return;
+  }
 
   if (currentView === "hme") {
     const resp = await send({ cmd: "hme_list", query, limit: 60 });
@@ -395,6 +686,11 @@ tabHmeEl.addEventListener("click", () => {
   refreshView();
   searchEl.focus();
 });
+tabBmEl.addEventListener("click", () => {
+  currentView = "bm";
+  refreshView();
+  searchEl.focus();
+});
 
 searchEl.addEventListener("input", () => {
   clearTimeout(searchTimer);
@@ -416,9 +712,11 @@ async function main() {
   }
 
   const aliasCount = typeof ping.alias_count === "number" ? ping.alias_count : 0;
-  subEl.textContent = aliasCount > 0
-    ? `${ping.count.toLocaleString()} logins · ${aliasCount} aliases`
-    : `${ping.count.toLocaleString()} saved logins`;
+  const bmCount = typeof ping.bookmark_count === "number" ? ping.bookmark_count : 0;
+  const parts = [`${ping.count.toLocaleString()} logins`];
+  if (aliasCount > 0) parts.push(`${aliasCount} aliases`);
+  if (bmCount > 0) parts.push(`${bmCount} bookmarks`);
+  subEl.textContent = parts.join(" · ");
 
   activeTab = await queryActiveTab();
   if (activeTab && activeTab.origin) {

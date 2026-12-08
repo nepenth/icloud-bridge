@@ -22,7 +22,9 @@ from ..proto.codec import decode_fields, first
 _MAX_DER_BYTES = 4 * 1024 * 1024
 _MAX_DER_DEPTH = 32
 _MAX_TAG_BYTES = 5
-_MIN_KEY_ID_LEN = 4
+# Apple's CloudKit private-zone PCSShareProtection uses 2-byte truncated key IDs alongside the
+# full 32-byte HMAC-SHA256 tag over keyset_raw + meta + sig_data.
+_MIN_KEY_ID_LEN = 2
 
 
 class PCSError(AppleError):

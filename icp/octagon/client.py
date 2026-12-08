@@ -14,6 +14,7 @@ from ..transport import ckks, cloudkit
 from ..keychain import pipeline
 from ..proto import cuttlefish as cf
 from ..proto.codec import decode_fields, first, first_str
+from ..bookmarks import client as bookmarks_client, store as bookmarks_store
 from ..errors import AppleError
 from ..sharing import groups as sharing
 from ..vault.host import CredentialStore
@@ -172,8 +173,8 @@ def build_join_peer(oct_state: dict, keys: ok.PeerKeySet, voucher: cf.SignedBlob
 
 
 def decrypt_to_vault(records_by_type: dict, oct_state: dict, tlks: dict | None = None,
-                     shared=None) -> int:
-    """Decrypt CKKS records and any best-effort shared groups into the vault."""
+                     shared=None, bookmarks_cb=None) -> int:
+    """Decrypt CKKS records and any best-effort shared groups & Safari bookmarks into local caches."""
     keys = load_peer_keys(oct_state)
     items = pipeline.decrypt_all(records_by_type, oct_state["peer_id"],
                                  keys.encryption.private_key, tlks)
@@ -189,6 +190,12 @@ def decrypt_to_vault(records_by_type: dict, oct_state: dict, tlks: dict | None =
                       for c in CredentialStore.from_items(g["items"]).all()]
     store = CredentialStore(creds)
     vault.save_vault(store)
+    if bookmarks_cb is not None:
+        try:
+            nodes = bookmarks_cb(items)
+            bookmarks_store.save_bookmarks(nodes)
+        except (AppleError, ValueError, IndexError, RecursionError, OverflowError, UnicodeDecodeError) as e:
+            log.warning("Safari bookmarks sync skipped: %s", type(e).__name__)
     return len(store)
 
 
@@ -379,5 +386,25 @@ class OctagonClient:
         tlks, view_synckeys = self.fetch_recoverable_tlks()
         records = self.sync_keychain()
         records.setdefault("synckey", []).extend(view_synckeys)
-        return decrypt_to_vault(records, self.record["octagon"], tlks, shared=lambda items:
-                                sharing.fetch_groups(self.record, self.device, self.anisette, items))
+        return decrypt_to_vault(
+            records,
+            self.record["octagon"],
+            tlks,
+            shared=lambda items: sharing.fetch_groups(self.record, self.device, self.anisette, items),
+            bookmarks_cb=lambda items: bookmarks_client.fetch_bookmarks(
+                self.record, self.device, self.anisette, items
+            ),
+        )
+
+    def sync_bookmarks(self) -> int:
+        """Read-only sync of Safari CloudKit Bookmarks using PCS keys from ProtectedCloudStorage."""
+        tlks, view_synckeys = self.fetch_recoverable_tlks()
+        records = self.sync_keychain(zones=("ProtectedCloudStorage", "Manatee"))
+        records.setdefault("synckey", []).extend(view_synckeys)
+        oct_state = self.record["octagon"]
+        keys = load_peer_keys(oct_state)
+        items = pipeline.decrypt_all(records, oct_state["peer_id"],
+                                     keys.encryption.private_key, tlks)
+        nodes = bookmarks_client.fetch_bookmarks(self.record, self.device, self.anisette, items)
+        bookmarks_store.save_bookmarks(nodes)
+        return sum(1 for n in nodes if n.kind == "bookmark")

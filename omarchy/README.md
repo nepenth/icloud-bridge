@@ -70,6 +70,7 @@ icp login
 After signing in:
 - Reload the extension in `chrome://extensions`.
 - Open **iCloud Passwords** anytime from `Super+Space` (or right-click the bar icon).
+- Browse or sync read-only **Safari iCloud Bookmarks** via `icp bookmarks --sync` (also refreshed automatically on `icp sync`) or the **Bookmarks** tab in the Chrome extension popup, with optional one-way mirroring into a dedicated `iCloud Bookmarks` Chrome folder.
 - Future `sudo pacman -Syu` upgrades update the CLI, native host, launcher icons, and symlinked Omarchy bar widget automatically — no need to re-run `icp-omarchy-setup`. (Click Reload in `chrome://extensions` if extension JS/icons changed.)
 
 ---

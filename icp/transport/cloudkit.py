@@ -40,6 +40,9 @@ CUTTLEFISH_SERVICE = "Cuttlefish"
 KCSHARING_CONTAINER = "com.apple.security.shared.keychain"
 KCSHARING_BUNDLE = "com.apple.security.kcsharing"
 
+SAFARI_BOOKMARKS_CONTAINER = "com.apple.SafariShared.WBSCloudBookmarksStore"
+SAFARI_BOOKMARKS_BUNDLE = "com.apple.SafariBookmarksSyncAgent"
+
 ENV_PRODUCTION = 1
 DB_PRIVATE = 1
 DB_SHARED = 2

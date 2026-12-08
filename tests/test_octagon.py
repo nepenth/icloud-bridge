@@ -102,12 +102,15 @@ class SyncSourcesTlksFromRpcTests(unittest.TestCase):
         captured = {}
         orig = octagon.decrypt_to_vault
         octagon.decrypt_to_vault = (
-            lambda recs, oct_state, tlks=None, shared=None: captured.update(recs=recs, tlks=tlks) or 7)
+            lambda recs, oct_state, tlks=None, shared=None, bookmarks_cb=None:
+            captured.update(recs=recs, tlks=tlks, has_bm=callable(bookmarks_cb)) or 7
+        )
         try:
             n = client.sync_and_decrypt()
         finally:
             octagon.decrypt_to_vault = orig
         self.assertEqual(n, 7)
+        self.assertTrue(captured["has_bm"])
         self.assertEqual(captured["tlks"], {"TLK-PW": b"k" * 64})           # TLKs from the RPC
         self.assertEqual(captured["recs"]["synckey"], ["ZONE-SYNCKEY", "VIEW-SYNCKEY"])  # merged
 

@@ -674,13 +674,32 @@ def _valid_page_domain(domain) -> bool:
     return True
 
 
-def handle(request: dict, store: CredentialStore, aliases: list | None = None) -> dict:
+def _count_tree_bookmarks(tree: list[dict]) -> int:
+    total = 0
+    for item in tree:
+        if item.get("kind") == "folder":
+            total += _count_tree_bookmarks(item.get("children") or [])
+        elif item.get("kind") == "bookmark":
+            total += 1
+    return total
+
+
+def handle(request: dict, store: CredentialStore, aliases: list | None = None,
+           bookmarks: list | None = None) -> dict:
+    from ..bookmarks import build_tree, search_bookmarks
+
     if not isinstance(request, dict):
         return {"ok": False, "error": "invalid request"}
     cmd = request.get("cmd")
     if cmd == "ping":
         active_aliases = [a for a in (aliases or []) if getattr(a, "is_active", True)]
-        return {"ok": True, "count": len(store), "alias_count": len(active_aliases)}
+        bm_count = _count_tree_bookmarks(build_tree(bookmarks or [], safe_urls_only=True))
+        return {
+            "ok": True,
+            "count": len(store),
+            "alias_count": len(active_aliases),
+            "bookmark_count": bm_count,
+        }
     if cmd == "match":
         domain = request.get("domain", "")
         if not _valid_page_domain(domain):
@@ -718,6 +737,17 @@ def handle(request: dict, store: CredentialStore, aliases: list | None = None) -
             if len(out) >= limit:
                 break
         return {"ok": True, "aliases": out}
+    if cmd == "bookmarks_tree":
+        tree = build_tree(bookmarks or [], safe_urls_only=True)
+        return {"ok": True, "tree": tree, "bookmark_count": _count_tree_bookmarks(tree)}
+    if cmd == "bookmarks_search":
+        query = request.get("query", "")
+        if not isinstance(query, str) or len(query) > 128:
+            return {"ok": False, "error": "invalid search query"}
+        raw_limit = request.get("limit", 100)
+        limit = max(1, min(raw_limit if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 100, 200))
+        hits = search_bookmarks(bookmarks or [], query, safe_urls_only=True, limit=limit)
+        return {"ok": True, "bookmarks": hits}
     if cmd == "get_credential":
         domain = request.get("domain", "")
         cred_id = request.get("id", "")
@@ -771,7 +801,7 @@ def handle(request: dict, store: CredentialStore, aliases: list | None = None) -
 
 
 def serve(store: CredentialStore, *, aliases: list | None = None,
-          instream=None, outstream=None) -> None:
+          bookmarks: list | None = None, instream=None, outstream=None) -> None:
     """Blocking native-messaging loop. Returns when the extension disconnects (EOF)."""
     while True:
         try:
@@ -781,7 +811,7 @@ def serve(store: CredentialStore, *, aliases: list | None = None,
             return
         if request is None:
             return
-        write_message(handle(request, store, aliases), outstream)
+        write_message(handle(request, store, aliases, bookmarks), outstream)
 
 
 def _disable_core_dumps() -> None:
@@ -844,7 +874,12 @@ def main(argv=None) -> int:
         aliases = load_aliases(strict=True)
     except Exception:
         aliases = []
-    serve(store, aliases=aliases)
+    try:
+        from ..bookmarks.store import load_bookmarks
+        bookmarks = load_bookmarks(strict=True)
+    except Exception:
+        bookmarks = []
+    serve(store, aliases=aliases, bookmarks=bookmarks)
     return 0
 
 

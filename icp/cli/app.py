@@ -858,6 +858,108 @@ def _ensure_web_session(s: dict, *, interactive: bool):
     return sess, account_data
 
 
+def cmd_bookmarks(args) -> int:
+    """View, search, or sync decrypted read-only Safari iCloud Bookmarks."""
+    import fcntl
+    from ..bookmarks import (
+        BookmarkError,
+        build_tree,
+        load_bookmarks_with_meta,
+        search_bookmarks,
+    )
+
+    if getattr(args, "sync", False):
+        lock = _open_sync_lock()
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            ui.err("busy - another sync is already running")
+            return EXIT_SKIPPED
+        try:
+            s = session.load()
+            if not s:
+                ui.err("not signed in - run: icp login")
+                return 1
+            if not (s.get("octagon") or {}).get("peer_id"):
+                ui.err("not joined to the keychain - run: icp login")
+                return 1
+            device = Device.load_or_create()
+            anisette = Anisette(args.anisette)
+            _ensure_fresh_tokens(s, device, anisette, interactive=sys.stdin.isatty(),
+                                 allow_password=True)
+            session.save(s)
+            client = octagon.OctagonClient(s, device, anisette)
+            session.save(s)
+            count = client.sync_bookmarks()
+            session.save(s)
+            if not getattr(args, "json", False):
+                ui.out(f"Synced {count} Safari bookmark(s).")
+        except (icloud.ICloudError, AnisetteError, GSAError, OctagonError,
+                CloudKitError, BookmarkError) as e:
+            ui.err(f"bookmarks sync failed: {e}")
+            return 1
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
+
+    nodes, synced_at = load_bookmarks_with_meta()
+    if not nodes:
+        if getattr(args, "json", False):
+            print(json.dumps({"synced_at": synced_at, "bookmark_count": 0, "folder_count": 0, "tree": []}))
+        else:
+            ui.out("No cached Safari bookmarks yet. Run `icp bookmarks --sync` (or `icp sync`).")
+        return 0
+
+    query = getattr(args, "query", None) or ""
+    if getattr(args, "json", False):
+        if query:
+            hits = search_bookmarks(nodes, query, safe_urls_only=False, limit=500)
+            print(json.dumps({"synced_at": synced_at, "query": query, "bookmarks": hits}, indent=2))
+        else:
+            tree = build_tree(nodes, safe_urls_only=False)
+            bcount = sum(1 for n in nodes if n.kind == "bookmark")
+            fcount = sum(1 for n in nodes if n.kind == "folder")
+            print(json.dumps({
+                "synced_at": synced_at,
+                "bookmark_count": bcount,
+                "folder_count": fcount,
+                "tree": tree,
+            }, indent=2))
+        return 0
+
+    if query:
+        hits = search_bookmarks(nodes, query, safe_urls_only=False, limit=200)
+        if not hits:
+            ui.out("No matching bookmarks.")
+            return 0
+        for h in hits:
+            folder = f"  [{ui.sanitize(h['folder'])}]" if h["folder"] else ""
+            ui.out(f"{ui.sanitize(h['title'])}{folder}")
+            ui.out(f"  {ui.sanitize(h['url'])}")
+        ui.step(f"{len(hits)} matching bookmark(s).")
+        return 0
+
+    tree = build_tree(nodes, safe_urls_only=False)
+    total_bookmarks = 0
+
+    def _print_nodes(items: list[dict], indent: int = 0) -> None:
+        nonlocal total_bookmarks
+        pad = "  " * indent
+        for it in items:
+            if it["kind"] == "folder":
+                kids = it.get("children") or []
+                ui.out(f"{pad}[{ui.sanitize(it['title'])}] ({len(kids)})")
+                _print_nodes(kids, indent + 1)
+            else:
+                total_bookmarks += 1
+                ui.out(f"{pad}- {ui.sanitize(it['title'])}  {ui.sanitize(it['url'])}")
+
+    _print_nodes(tree)
+    ui.step(f"{total_bookmarks} Safari bookmark(s).")
+    return 0
+
+
 def cmd_logout(args) -> int:
     """Shred and remove local session, encrypted caches, and (unless --keep-key) master key."""
     targets = (
@@ -865,6 +967,8 @@ def cmd_logout(args) -> int:
         paths.vault_file().with_suffix(".old.enc"),
         paths.aliases_file(),
         paths.aliases_file().with_suffix(".old.enc"),
+        paths.bookmarks_file(),
+        paths.bookmarks_file().with_suffix(".old.enc"),
     )
     for cache in targets:
         if paths.shred_and_unlink(cache):
@@ -921,6 +1025,13 @@ def main(argv=None) -> int:
     syp.add_argument("--force", action="store_true",
                      help="ignore the minimum interval / backoff (not the login stop)")
     syp.set_defaults(func=cmd_sync)
+
+    bp = sub.add_parser("bookmarks", help="browse, search, or sync read-only Safari iCloud Bookmarks")
+    bp.add_argument("query", nargs="?", help="filter bookmarks by substring of title, URL, or folder")
+    bp.add_argument("--sync", action="store_true",
+                    help="fetch and decrypt the latest Safari iCloud Bookmarks before displaying")
+    bp.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    bp.set_defaults(func=cmd_bookmarks)
 
     stp = sub.add_parser("status", help="sync pacing state (last sync, next allowed, login needed)")
     stp.add_argument("--json", action="store_true", help="machine-readable output")

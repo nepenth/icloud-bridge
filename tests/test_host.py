@@ -213,7 +213,7 @@ class DispatchTests(unittest.TestCase):
     def test_ping(self):
         self.assertEqual(
             host.handle({"cmd": "ping"}, self.store),
-            {"ok": True, "count": 1, "alias_count": 0},
+            {"ok": True, "count": 1, "alias_count": 0, "bookmark_count": 0},
         )
 
     def test_match(self):

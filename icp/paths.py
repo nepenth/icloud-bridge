@@ -168,6 +168,10 @@ def aliases_file() -> Path:
     return config_dir() / "aliases.enc"
 
 
+def bookmarks_file() -> Path:
+    return config_dir() / "bookmarks.enc"
+
+
 def sync_lock_file() -> Path:
     return config_dir() / "sync.lock"
 
