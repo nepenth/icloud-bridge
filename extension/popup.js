@@ -542,13 +542,19 @@ function renderBookmarks(bookmarks, { hasAny }) {
 
   const bar = document.createElement("div");
   bar.className = "bm-bar";
-  const note = document.createElement("span");
-  note.className = "bm-bar-note";
-  note.textContent = `Read-only mirror → "${MANAGED_BOOKMARK_FOLDER}"`;
-  const mirrorBtn = makeActionButton(
-    "Mirror to Chrome",
-    `Copy iCloud Safari bookmarks into a dedicated "${MANAGED_BOOKMARK_FOLDER}" folder in Chrome`,
+  const wizardBtn = makeActionButton(
+    "Sync Wizard...",
+    "Open the full-tab Safari <-> Chrome Bookmark Sync & Reconciliation Wizard",
     "primary",
+    () => {
+      chrome.tabs.create({ url: chrome.runtime.getURL("wizard.html") });
+      window.close();
+    }
+  );
+  const mirrorBtn = makeActionButton(
+    "Mirror Folder",
+    `Copy iCloud Safari bookmarks into a dedicated "${MANAGED_BOOKMARK_FOLDER}" folder in Chrome (read-only)`,
+    "",
     (btn) => mirrorBookmarksToChrome(btn)
   );
   if (!hasAny) {
@@ -557,7 +563,7 @@ function renderBookmarks(bookmarks, { hasAny }) {
       if (typeof id === "string" && id) mirrorBtn.disabled = false;
     });
   }
-  bar.append(note, mirrorBtn);
+  bar.append(wizardBtn, mirrorBtn);
   listEl.appendChild(bar);
 
   if (!bookmarks.length) {

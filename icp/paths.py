@@ -172,6 +172,24 @@ def bookmarks_file() -> Path:
     return config_dir() / "bookmarks.enc"
 
 
+def bookmark_sync_state_file() -> Path:
+    return config_dir() / "bookmark_sync_state.enc"
+
+
+def backup_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    d = Path(base) / "icloud-bridge" / "backups"
+    if d.exists() or d.is_symlink():
+        _check_safe_dir(d)
+    else:
+        d.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            _check_safe_dir(d)
+    return d
+
+
 def sync_lock_file() -> Path:
     return config_dir() / "sync.lock"
 

@@ -859,14 +859,34 @@ def _ensure_web_session(s: dict, *, interactive: bool):
 
 
 def cmd_bookmarks(args) -> int:
-    """View, search, or sync decrypted read-only Safari iCloud Bookmarks."""
+    """View, search, or sync decrypted Safari iCloud Bookmarks."""
     import fcntl
     from ..bookmarks import (
         BookmarkError,
         build_tree,
         load_bookmarks_with_meta,
+        load_sync_state,
         search_bookmarks,
     )
+
+    if getattr(args, "status", False):
+        st = load_sync_state()
+        nodes, synced_at = load_bookmarks_with_meta()
+        out = {
+            "initialized": st["initialized"],
+            "last_sync_at": st["last_sync_at"],
+            "reading_list_mode": st["reading_list_mode"],
+            "linked_bookmarks": len(st.get("links") or {}),
+            "cached_bookmarks": sum(1 for n in nodes if n.kind == "bookmark"),
+            "cache_synced_at": synced_at,
+            "backup_dir": str(paths.backup_dir()),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2))
+        else:
+            for k, v in out.items():
+                ui.out(f"{k:<18} {v}")
+        return 0
 
     if getattr(args, "sync", False):
         lock = _open_sync_lock()
@@ -969,6 +989,8 @@ def cmd_logout(args) -> int:
         paths.aliases_file().with_suffix(".old.enc"),
         paths.bookmarks_file(),
         paths.bookmarks_file().with_suffix(".old.enc"),
+        paths.bookmark_sync_state_file(),
+        paths.bookmark_sync_state_file().with_suffix(".old.enc"),
     )
     for cache in targets:
         if paths.shred_and_unlink(cache):
@@ -1026,10 +1048,12 @@ def main(argv=None) -> int:
                      help="ignore the minimum interval / backoff (not the login stop)")
     syp.set_defaults(func=cmd_sync)
 
-    bp = sub.add_parser("bookmarks", help="browse, search, or sync read-only Safari iCloud Bookmarks")
+    bp = sub.add_parser("bookmarks", help="browse, search, or sync Safari iCloud Bookmarks")
     bp.add_argument("query", nargs="?", help="filter bookmarks by substring of title, URL, or folder")
     bp.add_argument("--sync", action="store_true",
                     help="fetch and decrypt the latest Safari iCloud Bookmarks before displaying")
+    bp.add_argument("--status", action="store_true",
+                    help="show 3-way Safari <-> Chrome bookmark sync baseline status")
     bp.add_argument("--json", action="store_true", help="machine-readable JSON output")
     bp.set_defaults(func=cmd_bookmarks)
 

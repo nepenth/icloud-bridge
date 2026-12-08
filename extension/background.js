@@ -35,6 +35,15 @@ function isPopupPage(sender) {
   );
 }
 
+function isWizardPage(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (sender.tab && sender.frameId !== 0) return false;
+  const wizardUrl = chrome.runtime.getURL("wizard.html");
+  return typeof sender.url === "string" && (
+    sender.url === wizardUrl || sender.url.startsWith(`${wizardUrl}?`) || sender.url.startsWith(`${wizardUrl}#`)
+  );
+}
+
 function isTopLevelContentScript(sender) {
   return Boolean(
     sender &&
@@ -60,9 +69,51 @@ async function handleMessage(message, sender) {
     return { ok: false, error: "invalid message" };
   }
 
-  // Extension popup (browser chrome only): never reachable from web pages or content scripts.
+  // Wizard-only mutating bookmark sync endpoints: NEVER reachable from popup, web pages, or content scripts.
+  if (isWizardPage(sender)) {
+    if (message.cmd === "bookmarks_sync_status") {
+      return nativeRequest({ cmd: "bookmarks_sync_status" });
+    }
+    if (message.cmd === "bookmarks_plan") {
+      const chromeTree = Array.isArray(message.chrome_tree) ? message.chrome_tree : [];
+      if (JSON.stringify(chromeTree).length > 900 * 1024) {
+        return { ok: false, error: "Chrome bookmark tree exceeds native messaging size cap" };
+      }
+      return nativeRequest({
+        cmd: "bookmarks_plan",
+        chrome_tree: chromeTree,
+        mode: typeof message.mode === "string" ? message.mode : "auto",
+        reading_list_mode: typeof message.reading_list_mode === "string" ? message.reading_list_mode : "exclude",
+        conflict_policy: typeof message.conflict_policy === "string" ? message.conflict_policy : "prefer_safari",
+        refresh_safari: Boolean(message.refresh_safari),
+      });
+    }
+    if (message.cmd === "bookmarks_backup_chrome") {
+      const chromeTree = Array.isArray(message.chrome_tree) ? message.chrome_tree : [];
+      if (JSON.stringify(chromeTree).length > 900 * 1024) {
+        return { ok: false, error: "Chrome bookmark tree exceeds native messaging backup cap" };
+      }
+      return nativeRequest({ cmd: "bookmarks_backup_chrome", chrome_tree: chromeTree });
+    }
+    if (message.cmd === "bookmarks_apply_safari") {
+      return nativeRequest({
+        cmd: "bookmarks_apply_safari",
+        ops: Array.isArray(message.ops) ? message.ops : [],
+        allow_bulk_delete: Boolean(message.allow_bulk_delete),
+      });
+    }
+    if (message.cmd === "bookmarks_commit_state") {
+      return nativeRequest({
+        cmd: "bookmarks_commit_state",
+        state: message.state && typeof message.state === "object" ? message.state : {},
+      });
+    }
+    return { ok: false, error: "unknown wizard command" };
+  }
+
+  // Extension popup (browser chrome only): read-only bookmarks + autofill/clipboard copy.
   if (isPopupPage(sender)) {
-    if (message.cmd === "ping" || message.cmd === "bookmarks_tree") {
+    if (message.cmd === "ping" || message.cmd === "bookmarks_tree" || message.cmd === "bookmarks_sync_status") {
       return nativeRequest({ cmd: message.cmd });
     }
     if (message.cmd === "search" || message.cmd === "hme_list" || message.cmd === "bookmarks_search") {

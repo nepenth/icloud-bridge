@@ -33,8 +33,10 @@ from urllib.parse import urlsplit
 from .. import paths
 from .. import totp as totp_codes
 
-# Native messaging hard frame cap (Chrome's own limit is 1 MiB from host, 4 GiB max framing).
+# Native messaging hard frame cap (Chrome's own limit is 1 MiB from host -> extension;
+# extension -> host frames may carry larger bookmark trees up to 8 MiB).
 MAX_MESSAGE_BYTES = 1024 * 1024
+MAX_INCOMING_MESSAGE_BYTES = 8 * 1024 * 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -657,6 +659,11 @@ def read_message(stream=None) -> dict | None:
 def write_message(message: dict, stream=None) -> None:
     stream = stream or sys.stdout.buffer
     encoded = json.dumps(message).encode("utf-8")
+    if len(encoded) > MAX_MESSAGE_BYTES:
+        encoded = json.dumps({
+            "ok": False,
+            "error": f"response exceeded Chrome 1 MiB native messaging limit ({len(encoded)} bytes)",
+        }).encode("utf-8")
     stream.write(struct.pack("<I", len(encoded)))
     stream.write(encoded)
     stream.flush()
@@ -684,9 +691,71 @@ def _count_tree_bookmarks(tree: list[dict]) -> int:
     return total
 
 
+def _run_live_bookmark_op(op_kind: str, ops: list[dict] | None = None,
+                          allow_bulk_delete: bool = False) -> dict:
+    """Acquire sync.lock and run a live Safari bookmarks refresh or write batch (non-interactive)."""
+    import fcntl
+    from ..auth import icloud, session
+    from ..auth.anisette import Anisette, AnisetteError
+    from ..auth.device import Device
+    from ..auth.gsa import GSAError
+    from ..bookmarks import BookmarkError
+    from ..cli import app as cli_app
+    from ..octagon import client as octagon
+    from ..transport.cloudkit import CloudKitError
+
+    lock = cli_app._open_sync_lock()
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"ok": False, "error": "another sync is currently running; please retry in a moment"}
+        try:
+            s = session.load(allow_unlock=False)
+            if not s or not (s.get("octagon") or {}).get("peer_id"):
+                return {"ok": False, "error": "not signed in or joined — run `icloud-bridge login`"}
+            device = Device.load_or_create()
+            anisette = Anisette()
+            cli_app._ensure_fresh_tokens(s, device, anisette, interactive=False, allow_password=False)
+            session.save(s)
+            oc = octagon.OctagonClient(s, device, anisette)
+            session.save(s)
+            if op_kind == "refresh":
+                count = oc.sync_bookmarks()
+                session.save(s)
+                return {"ok": True, "count": count}
+            outcome = oc.apply_bookmark_ops(ops or [], allow_bulk_delete=allow_bulk_delete)
+            session.save(s)
+            if outcome.get("errors"):
+                first_err = outcome["errors"][0].get("error", "Safari write failed")
+                return {"ok": False, "error": first_err, **outcome}
+            return {"ok": True, **outcome}
+        except (icloud.ICloudError, AnisetteError, GSAError, octagon.OctagonError,
+                CloudKitError, BookmarkError, session.SessionError) as e:
+            return {"ok": False, "error": str(e)}
+    finally:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock.close()
+
+
 def handle(request: dict, store: CredentialStore, aliases: list | None = None,
            bookmarks: list | None = None) -> dict:
-    from ..bookmarks import build_tree, search_bookmarks
+    from ..bookmarks import (
+        VALID_CONFLICT_POLICIES,
+        VALID_READING_LIST_MODES,
+        build_tree,
+        flatten_safari_bookmarks,
+        load_bookmarks,
+        load_sync_state,
+        plan_incremental_sync,
+        plan_initial_reconciliation,
+        save_chrome_backup,
+        save_sync_state,
+        search_bookmarks,
+    )
 
     if not isinstance(request, dict):
         return {"ok": False, "error": "invalid request"}
@@ -748,6 +817,110 @@ def handle(request: dict, store: CredentialStore, aliases: list | None = None,
         limit = max(1, min(raw_limit if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 100, 200))
         hits = search_bookmarks(bookmarks or [], query, safe_urls_only=True, limit=limit)
         return {"ok": True, "bookmarks": hits}
+    if cmd == "bookmarks_sync_status":
+        try:
+            st = load_sync_state(strict=False)
+        except Exception:
+            st = {"initialized": False, "last_sync_at": 0.0, "reading_list_mode": "exclude", "links": {}}
+        sf = flatten_safari_bookmarks(bookmarks or [])
+        return {
+            "ok": True,
+            "initialized": bool(st.get("initialized")),
+            "last_sync_at": float(st.get("last_sync_at") or 0.0),
+            "reading_list_mode": st.get("reading_list_mode", "exclude"),
+            "link_count": len(st.get("links") or {}),
+            "safari_count": len(sf["bookmarks"]),
+            "reading_list_count": len(sf["reading_list"]),
+        }
+    if cmd == "bookmarks_plan":
+        chrome_tree = request.get("chrome_tree")
+        if not isinstance(chrome_tree, list):
+            return {"ok": False, "error": "missing chrome_tree"}
+        mode = request.get("mode", "auto")
+        if mode not in ("auto", "initial", "incremental"):
+            return {"ok": False, "error": "invalid plan mode"}
+        rl_mode = request.get("reading_list_mode", "exclude")
+        if rl_mode not in VALID_READING_LIST_MODES:
+            return {"ok": False, "error": "invalid reading_list_mode"}
+        policy = request.get("conflict_policy", "prefer_safari")
+        if policy not in VALID_CONFLICT_POLICIES:
+            return {"ok": False, "error": "invalid conflict_policy"}
+        cur_bookmarks = bookmarks
+        if request.get("refresh_safari") is True:
+            ref = _run_live_bookmark_op("refresh")
+            if not ref.get("ok"):
+                return ref
+            try:
+                cur_bookmarks = load_bookmarks(strict=True)
+            except Exception as e:
+                return {"ok": False, "error": f"failed to reload refreshed bookmarks: {e}"}
+        elif cur_bookmarks is None:
+            try:
+                cur_bookmarks = load_bookmarks(strict=True)
+            except Exception:
+                cur_bookmarks = []
+        else:
+            # Always pick up any bookmarks.enc written after host startup (e.g. post-apply).
+            try:
+                if paths.bookmarks_file().exists():
+                    cur_bookmarks = load_bookmarks(strict=True)
+            except Exception:
+                pass
+        try:
+            st = load_sync_state(strict=False)
+        except Exception as e:
+            return {"ok": False, "error": f"unable to load bookmark sync state: {e}"}
+        if mode == "initial" or (mode == "auto" and not st.get("initialized")):
+            plan = plan_initial_reconciliation(
+                cur_bookmarks, chrome_tree, reading_list_mode=rl_mode, conflict_policy=policy
+            )
+        else:
+            plan = plan_incremental_sync(
+                cur_bookmarks, chrome_tree, st, reading_list_mode=rl_mode, conflict_policy=policy
+            )
+        # Keep exact_matches compact for Chrome's 1 MiB host->extension frame cap.
+        if len(json.dumps({"ok": True, "plan": plan}).encode("utf-8")) > MAX_MESSAGE_BYTES - 16384:
+            plan["exact_matches"] = [
+                {
+                    "id": ex["id"],
+                    "safari": {
+                        "id": ex["safari"]["id"], "title": ex["safari"]["title"],
+                        "url": ex["safari"]["url"], "norm_url": ex["safari"]["norm_url"],
+                        "root": ex["safari"]["root"], "folder_path": ex["safari"]["folder_path"],
+                    },
+                    "chrome": {"id": ex["chrome"]["id"]},
+                    "action": "link",
+                }
+                for ex in plan.get("exact_matches") or []
+            ]
+        return {"ok": True, "state_initialized": bool(st.get("initialized")), "plan": plan}
+    if cmd == "bookmarks_backup_chrome":
+        chrome_tree = request.get("chrome_tree")
+        if not isinstance(chrome_tree, list):
+            return {"ok": False, "error": "missing chrome_tree"}
+        try:
+            bpath = save_chrome_backup(chrome_tree)
+        except (OSError, ValueError, PermissionError) as e:
+            return {"ok": False, "error": f"backup failed: {e}"}
+        return {"ok": True, "backup_path": str(bpath)}
+    if cmd == "bookmarks_apply_safari":
+        ops = request.get("ops")
+        if not isinstance(ops, list):
+            return {"ok": False, "error": "missing ops list"}
+        allow_bulk = request.get("allow_bulk_delete") is True
+        return _run_live_bookmark_op("apply", ops=ops, allow_bulk_delete=allow_bulk)
+    if cmd == "bookmarks_commit_state":
+        raw_state = request.get("state")
+        if not isinstance(raw_state, dict):
+            return {"ok": False, "error": "missing state object"}
+        links = raw_state.get("links")
+        if not isinstance(links, dict) or len(links) > 50_000:
+            return {"ok": False, "error": "invalid links map"}
+        try:
+            save_sync_state(raw_state)
+        except Exception as e:
+            return {"ok": False, "error": f"failed to save sync state: {e}"}
+        return {"ok": True, "link_count": len(links)}
     if cmd == "get_credential":
         domain = request.get("domain", "")
         cred_id = request.get("id", "")

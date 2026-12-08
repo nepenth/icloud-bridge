@@ -14,7 +14,7 @@ from ..transport import ckks, cloudkit
 from ..keychain import pipeline
 from ..proto import cuttlefish as cf
 from ..proto.codec import decode_fields, first, first_str
-from ..bookmarks import client as bookmarks_client, store as bookmarks_store
+from ..bookmarks import client as bookmarks_client, store as bookmarks_store, writer as bookmarks_writer
 from ..errors import AppleError
 from ..sharing import groups as sharing
 from ..vault.host import CredentialStore
@@ -408,3 +408,22 @@ class OctagonClient:
         nodes = bookmarks_client.fetch_bookmarks(self.record, self.device, self.anisette, items)
         bookmarks_store.save_bookmarks(nodes)
         return sum(1 for n in nodes if n.kind == "bookmark")
+
+    def apply_bookmark_ops(self, ops: list[dict], *, allow_bulk_delete: bool = False) -> dict:
+        """Apply validated Safari CloudKit bookmark write operations and refresh bookmarks.enc."""
+        tlks, view_synckeys = self.fetch_recoverable_tlks()
+        records = self.sync_keychain(zones=("ProtectedCloudStorage", "Manatee"))
+        records.setdefault("synckey", []).extend(view_synckeys)
+        oct_state = self.record["octagon"]
+        keys = load_peer_keys(oct_state)
+        items = pipeline.decrypt_all(records, oct_state["peer_id"],
+                                     keys.encryption.private_key, tlks)
+        w = bookmarks_writer.SafariBookmarkWriter.open_live(
+            self.record, self.device, self.anisette, items
+        )
+        outcome = w.apply_operations(ops, allow_bulk_delete=allow_bulk_delete)
+        # Re-fetch authoritative snapshot so local bookmarks.enc reflects every applied change.
+        nodes = bookmarks_client.fetch_bookmarks(self.record, self.device, self.anisette, items)
+        bookmarks_store.save_bookmarks(nodes)
+        outcome["safari_bookmark_count"] = sum(1 for n in nodes if n.kind == "bookmark")
+        return outcome

@@ -52,6 +52,10 @@ def _pos(v) -> list[list]:
     return out
 
 
+def _int(v, default: int = 1) -> int:
+    return int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else default
+
+
 def load_bookmarks_with_meta(*, strict: bool = False) -> tuple[list[BookmarkNode], float]:
     f = paths.bookmarks_file()
     if not f.exists():
@@ -85,6 +89,10 @@ def load_bookmarks_with_meta(*, strict: bool = False) -> tuple[list[BookmarkNode
             position=_pos(item.get("position")),
             date_added=_num(item.get("date_added")),
             is_tab_group=item.get("is_tab_group") is True,
+            etag=_str(item.get("etag")),
+            protection_tag=_str(item.get("protection_tag")),
+            title_gen=_int(item.get("title_gen"), 1),
+            parent_gen=_int(item.get("parent_gen"), 1),
         ))
     return out, synced_at
 

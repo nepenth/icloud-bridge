@@ -59,6 +59,10 @@ class BookmarkNode:
     position: list[list] = dataclasses.field(default_factory=list)
     date_added: float = 0.0
     is_tab_group: bool = False
+    etag: str = ""
+    protection_tag: str = ""
+    title_gen: int = 1
+    parent_gen: int = 1
 
     def position_sort_key(self) -> tuple:
         """Exact Safari WBSCRDTPosition lexicographical sort key."""
@@ -187,11 +191,15 @@ def _parse_safari_record(raw: bytes) -> dict:
         vf = decode_fields(val)
         fields[fname] = (first(vf, 1, 0), vf)
     prot = first(f, 13)
+    prot_fields = decode_fields(prot) if prot else {}
     return {
         "name": name,
         "type": rtype,
+        "etag": first_str(f, 1, "") or "",
         "fields": fields,
-        "protection": first(decode_fields(prot), 1) if prot else None,
+        "protection": first(prot_fields, 1) if prot else None,
+        "protection_tag": first_str(prot_fields, 2, "") if prot else "",
+        "protection_raw": prot,
     }
 
 
@@ -257,6 +265,17 @@ def decrypt_bookmark_records(records: list[dict], idents, default_keys) -> list[
             if not title and rtype == "BookmarkList" and rname in _BUILTIN_FOLDER_TITLES:
                 title = _BUILTIN_FOLDER_TITLES[rname]
 
+            def _gen(fname: str) -> int:
+                entry = fields.get(fname)
+                if entry is None:
+                    return 1
+                v = first(entry[1], 4, 1)
+                return int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 1
+
+            etag = str(rec.get("etag") or "")
+            prot_tag = str(rec.get("protection_tag") or "")
+            parent_gen = _gen("ParentAndPosition_generation")
+
             if rtype == "BookmarkList":
                 is_tg = bool(first(fields["IsTabGroup"][1], 4, 0)) if "IsTabGroup" in fields else False
                 nodes.append(BookmarkNode(
@@ -266,6 +285,10 @@ def decrypt_bookmark_records(records: list[dict], idents, default_keys) -> list[
                     parent_id=parent_id,
                     position=position,
                     is_tab_group=is_tg,
+                    etag=etag,
+                    protection_tag=prot_tag,
+                    title_gen=_gen("TitleAndIdentityHash_generation"),
+                    parent_gen=parent_gen,
                 ))
             else:
                 url_raw = _decrypt_encrypted_field(rec, "URL", rkeys)
@@ -280,6 +303,10 @@ def decrypt_bookmark_records(records: list[dict], idents, default_keys) -> list[
                     parent_id=parent_id,
                     position=position,
                     date_added=date_added,
+                    etag=etag,
+                    protection_tag=prot_tag,
+                    title_gen=_gen("TitleURLAndIdentityHash_generation"),
+                    parent_gen=parent_gen,
                 ))
         except (pcs.PCSError, ProtoError, ValueError, IndexError, KeyError,
                 RecursionError, OverflowError, UnicodeDecodeError) as e:

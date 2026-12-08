@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>iCloud Bridge — Safari ↔ Chrome Bookmark Sync Wizard</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --surface: #f0f2f6;
+      --ink: #1d1d1f;
+      --muted: #6e6e73;
+      --line: #e2e5ec;
+      --accent: #0071e3;
+      --accent-soft: rgba(0, 113, 227, 0.11);
+      --accent-border: rgba(0, 113, 227, 0.30);
+      --ok: #15803d;
+      --ok-soft: rgba(21, 128, 61, 0.10);
+      --warn: #b45309;
+      --warn-soft: rgba(180, 83, 9, 0.10);
+      --err: #c81e1e;
+      --err-soft: rgba(200, 30, 30, 0.10);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111318;
+        --card: #181c23;
+        --surface: #212630;
+        --ink: #f5f5f7;
+        --muted: #9aa0aa;
+        --line: #2c323e;
+        --accent: #38bdf8;
+        --accent-soft: rgba(56, 189, 248, 0.14);
+        --accent-border: rgba(56, 189, 248, 0.34);
+        --ok: #34d399;
+        --ok-soft: rgba(52, 211, 153, 0.12);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.12);
+        --err: #f87171;
+        --err-soft: rgba(248, 113, 113, 0.12);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 14px/1.45 -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 24px 20px 88px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand img {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .brand .sub {
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+    .pill.warn { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+    }
+    .controls-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      align-items: end;
+    }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    select, button {
+      font: inherit;
+    }
+    select {
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 13px;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--ink);
+      margin-top: 12px;
+    }
+    .btn {
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .btn:hover:not(:disabled) {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn.primary:hover:not(:disabled) {
+      filter: brightness(1.06);
+      color: #ffffff;
+    }
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .stat {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .stat .num {
+      font-size: 22px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat .lbl {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .banner {
+      padding: 12px 14px;
+      border-radius: 10px;
+      margin-bottom: 16px;
+      font-size: 13px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+    }
+    .banner.err { background: var(--err-soft); color: var(--err); border-color: transparent; }
+    .banner.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+    .banner.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+
+    .sec-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .sec-hdr h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .sec-hdr .sec-actions {
+      display: flex;
+      gap: 6px;
+    }
+    .sec-hdr .btn {
+      padding: 4px 10px;
+      font-size: 12px;
+    }
+    .item-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .item {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+    }
+    .item-left {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+    .item-meta {
+      min-width: 0;
+      flex: 1;
+    }
+    .item-title {
+      font-weight: 500;
+      word-break: break-word;
+    }
+    .item-sub {
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-all;
+      margin-top: 2px;
+    }
+    .diff-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 6px;
+      font-size: 12px;
+    }
+    .diff-box {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 6px 8px;
+    }
+    .diff-box .side {
+      font-weight: 600;
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      margin-bottom: 2px;
+    }
+
+    .footer-bar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: var(--card);
+      border-top: 1px solid var(--line);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      z-index: 10;
+    }
+    .footer-summary {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <img src="icons/icon-48.png" alt="">
+        <div>
+          <h1>Safari ↔ Chrome Bookmark Sync Wizard</h1>
+          <div class="sub">Dry-run reconciliation with automatic Chrome backup and 3-way sync tracking</div>
+        </div>
+      </div>
+      <span id="state-pill" class="pill">Checking status...</span>
+    </header>
+
+    <div class="card">
+      <div class="controls-grid">
+        <label class="field">
+          Sync Direction
+          <select id="sync-direction">
+            <option value="two_way" selected>Two-Way (Safari ↔ Chrome)</option>
+            <option value="pull_only">One-Way Pull (Safari → Chrome only)</option>
+          </select>
+        </label>
+        <label class="field">
+          Safari Reading List (Excluded by Default)
+          <select id="reading-list-mode">
+            <option value="exclude" selected>Exclude Reading List (default)</option>
+            <option value="chrome_reading_list">Sync to Chrome Native Reading List</option>
+            <option value="subfolder">Copy into "Other Bookmarks / Reading List"</option>
+          </select>
+        </label>
+        <label class="field">
+          Default for Title/Folder Differences
+          <select id="conflict-policy">
+            <option value="prefer_safari" selected>Prefer Safari</option>
+            <option value="prefer_chrome">Prefer Chrome</option>
+            <option value="skip">Skip differences</option>
+          </select>
+        </label>
+        <button id="analyze-btn" class="btn primary" type="button">Analyze (Dry Run)</button>
+      </div>
+      <label class="check-row">
+        <input id="refresh-safari" type="checkbox" checked>
+        Refresh latest Safari bookmarks from iCloud before analyzing
+      </label>
+    </div>
+
+    <div id="banner" class="banner hidden"></div>
+    <div id="stats" class="stats hidden"></div>
+    <div id="sections"></div>
+  </div>
+
+  <div id="footer" class="footer-bar hidden">
+    <div>
+      <div id="footer-summary" class="footer-summary"></div>
+      <label id="bulk-delete-wrap" class="check-row hidden" style="margin-top:4px;font-size:12px;">
+        <input id="confirm-bulk-delete" type="checkbox">
+        <span id="bulk-delete-label"></span>
+      </label>
+    </div>
+    <button id="apply-btn" class="btn primary" type="button">Backup Chrome &amp; Apply Sync Plan</button>
+  </div>
+
+  <script src="wizard.js"></script>
+</body>
+</html>

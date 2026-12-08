@@ -50,6 +50,7 @@ jobs:
           node --check extension/background.js
           node --check extension/content.js
           node --check extension/popup.js
+          node --check extension/wizard.js
 
       - name: Run Python test suite against Arch system libraries
         run: PYTHONPATH="$PWD" pytest tests -v
