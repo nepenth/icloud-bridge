@@ -103,6 +103,28 @@ function flashButton(btn, label, ok) {
   }, 1500);
 }
 
+async function copyPlainText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
 function makeActionButton(label, title, className, onClick) {
   const btn = document.createElement("button");
   btn.type = "button";
@@ -218,11 +240,10 @@ function renderCredentials(creds, { allowFill }) {
     if (c.username) {
       actions.append(
         makeActionButton("User", "Copy username", "", async (btn) => {
-          try {
-            await navigator.clipboard.writeText(c.username);
+          if (await copyPlainText(c.username)) {
             flashButton(btn, "Copied", true);
             showToast("Username copied");
-          } catch (_) {
+          } else {
             flashButton(btn, "Failed", false);
           }
         })
@@ -230,11 +251,11 @@ function renderCredentials(creds, { allowFill }) {
     }
 
     actions.append(
-      makeActionButton("Password", "Copy password securely via native host (paste-once / clears in 30s)", "", async (btn) => {
+      makeActionButton("Password", "Copy password securely via native host (clears in 30s)", "", async (btn) => {
         const resp = await send({ cmd: "copy_password", id: c.id });
         if (resp && resp.ok && resp.copied) {
           flashButton(btn, "Copied", true);
-          showToast(`Copied (${resp.clear_seconds || 30}s / paste-once)`);
+          showToast(`Copied (${resp.clear_seconds || 30}s)`);
           return;
         }
         flashButton(btn, "Failed", false);
@@ -244,7 +265,7 @@ function renderCredentials(creds, { allowFill }) {
 
     if (c.has_totp) {
       actions.append(
-        makeActionButton("2FA", "Copy & show fresh verification code (paste-once / clears in 30s)", "", async (btn) => {
+        makeActionButton("2FA", "Copy & show fresh verification code (clears in 30s)", "", async (btn) => {
           const resp = await send({ cmd: "copy_totp", id: c.id });
           if (resp && resp.ok && resp.totp && resp.totp.code) {
             attachTotpBanner(card, resp.totp);
@@ -300,22 +321,18 @@ function renderAliases(aliases) {
     actions.className = "actions";
     actions.append(
       makeActionButton("Copy Email", "Copy Hide My Email address", "primary", async (btn) => {
-        try {
-          await navigator.clipboard.writeText(a.address);
+        if (await copyPlainText(a.address)) {
           flashButton(btn, "Copied", true);
           showToast("Alias copied");
-        } catch (_) {
+        } else {
           flashButton(btn, "Failed", false);
         }
       })
     );
 
     card.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(a.address);
+      if (await copyPlainText(a.address)) {
         showToast("Alias copied");
-      } catch (_) {
-        // ignore
       }
     });
 

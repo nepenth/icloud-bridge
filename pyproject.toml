@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "icloud-bridge"
-version = "0.5.0"
+version = "0.5.1"
 description = "Hardened Linux <-> iCloud bridge for Keychain Passwords, 2FA, Hide My Email, and Safari Bookmarks"
 requires-python = ">=3.10"
 dependencies = [

@@ -69,51 +69,200 @@
     return deepQueryAll(selector)[0] || null;
   }
 
-  function looksLikeUsername(el) {
-    const hay = `${el.name} ${el.id} ${el.autocomplete} ${el.placeholder || ""} ${
+  const AUTH_AUTOCOMPLETE_TOKENS = new Set([
+    "username", "current-password", "new-password", "one-time-code", "webauthn",
+  ]);
+  const NON_AUTH_AUTOCOMPLETE_TOKENS = new Set([
+    "name", "given-name", "additional-name", "family-name", "honorific-prefix",
+    "honorific-suffix", "nickname", "organization", "organization-title",
+    "street-address", "address-line1", "address-line2", "address-line3",
+    "address-level1", "address-level2", "address-level3", "address-level4",
+    "country", "country-name", "postal-code",
+    "cc-name", "cc-given-name", "cc-additional-name", "cc-family-name",
+    "cc-number", "cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc", "cc-type",
+    "transaction-currency", "transaction-amount", "language",
+    "bday", "bday-day", "bday-month", "bday-year", "sex", "url", "photo",
+    "tel", "tel-country-code", "tel-national", "tel-area-code", "tel-local",
+    "tel-extension", "impp", "shipping", "billing",
+  ]);
+  const NON_AUTH_ROLES = new Set(["searchbox", "combobox", "spinbutton"]);
+  const NON_AUTH_FIELD_RE = new RegExp(
+    "(?:^|[\\s_.-])(" +
+      "search|query|filter|find|lookup|subject|title|comment|message|body|note|notes|" +
+      "description|reply|street[_-]?address|mailing[_-]?address|shipping[_-]?address|" +
+      "billing[_-]?address|home[_-]?address|address[_-]?line\\d*|street|city|state|province|" +
+      "zip|postal|postcode|country|organization|org|first[_-]?name|last[_-]?name|" +
+      "full[_-]?name|display[_-]?name|nick[_-]?name|recipient|invite|coupon|promo|voucher|" +
+      "discount|gift|referral|card|ccnum|cvv|cvc|iban|routing|amount|price|quantity|qty|" +
+      "tag|tags|label|slug|url|website|hostname|port|path|repo|branch|commit|issue|ticket|" +
+      "order|invoice|tracking|captcha|dob|birth|ssn|tax|fax|" +
+      "subscribe|newsletter|contact|feedback|support|billing|shipping" +
+      ")(?:$|[\\s_.-])",
+    "i"
+  );
+  const PAYMENT_FIELD_RE =
+    /(?:^|[\s_.-])(card(?:number|num|holder)?|ccnum|cvv|cvc|expir(?:y|ation)|iban|routing|billing|shipping)(?:$|[\s_.-])/i;
+  const PAYMENT_AC_RE = /^cc-|^(?:billing|shipping|postal-code|street-address|address-line)/;
+  const PHONE_ONLY_RE = /(?:^|[\s_.-])(phone|mobile|telephone|cell)(?:$|[\s_.-])/i;
+  const AUTH_URL_RE =
+    /(?:^|[\/._-])(login|log-in|signin|sign-in|auth|oauth|sso|session|okta|cognito|authorize|authenticate|verify|challenge|identifier)(?:[\/._-]|$)/i;
+  const AUTH_FORM_RE =
+    /\b(sign[\s_-]*in|log[\s_-]*in|login|signin|authenticate|sso|oauth|auth)\b/i;
+  const WEAK_STEP_BTN_RE = /^\s*(next|continue)\s*$/i;
+  const USERNAME_ATTR_RE =
+    /(?:^|[\s_.-])(user(?:name|_?id)?|login(?:_?id)?|sign[._-]?in|log[._-]?in|e-?mail(?:[_-]?address)?|apple[._-]?id|account[._-]?id|identifier)(?:$|[\s_.-])/i;
+
+  function autocompleteTokens(el) {
+    return (el.autocomplete || "").toLowerCase().trim().split(/\s+/).filter(Boolean);
+  }
+
+  function fieldMeta(el) {
+    return `${el.name || ""} ${el.id || ""} ${el.autocomplete || ""} ${el.placeholder || ""} ${
       el.getAttribute("aria-label") || ""
-    }`.toLowerCase();
-    return /user|email|e-mail|login|account|identif|phone|tel\b/.test(hay)
-      || el.type === "email" || el.type === "username";
+    }`;
+  }
+
+  function fieldWords(el) {
+    return fieldMeta(el).toLowerCase().replace(/[\s_-]/g, "");
+  }
+
+  function isPaymentForm(el) {
+    const scope = el && el.form ? el.form : null;
+    if (!scope) return false;
+    const inputs = deepQueryAll("input", scope);
+    for (const inp of inputs) {
+      if (inp === el) continue;
+      if (autocompleteTokens(inp).some((t) => PAYMENT_AC_RE.test(t))) return true;
+      if (PAYMENT_FIELD_RE.test(fieldMeta(inp))) return true;
+    }
+    return false;
+  }
+
+  function isExcludedNonAuthField(el, { allowPhone = false } = {}) {
+    if (!el) return true;
+    const type = (el.type || "text").toLowerCase();
+    if (type === "search") return true;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    if (role === "searchbox") return true;
+    if ((el.inputMode || "").toLowerCase() === "search") return true;
+
+    const ac = autocompleteTokens(el);
+    if (ac.some((t) => AUTH_AUTOCOMPLETE_TOKENS.has(t))) return false;
+    if (ac.some((t) => NON_AUTH_AUTOCOMPLETE_TOKENS.has(t))) {
+      // Allow autocomplete="tel" only when explicitly inside a verified phone-login context.
+      if (!(allowPhone && ac.every((t) => t === "tel" || t === "tel-national"))) return true;
+    }
+
+    const meta = fieldMeta(el);
+    if (NON_AUTH_FIELD_RE.test(meta)) return true;
+
+    // Exclude combobox/spinbutton widgets unless they explicitly look like username/email or OTP.
+    if (NON_AUTH_ROLES.has(role)) {
+      const looksAuthRole =
+        type === "email" || type === "username" || ac.includes("email") ||
+        USERNAME_ATTR_RE.test(meta);
+      if (!looksAuthRole) return true;
+    }
+
+    // Reject standalone phone fields (e.g., shipping/contact phone), while still allowing
+    // combined login inputs ("Email or phone") or explicit phone-only login flows.
+    if (!allowPhone && PHONE_ONLY_RE.test(meta) && !USERNAME_ATTR_RE.test(meta)) return true;
+    return false;
+  }
+
+  function looksLikeUsername(el, opts) {
+    if (!el || looksLikePassword(el) || isExcludedNonAuthField(el, opts)) return false;
+    const ac = autocompleteTokens(el);
+    if (ac.includes("username") || ac.includes("webauthn") || ac.includes("email")) return true;
+    const type = (el.type || "text").toLowerCase();
+    if (type === "email" || type === "username") return true;
+    if (opts && opts.allowPhone && (type === "tel" || PHONE_ONLY_RE.test(fieldMeta(el)))) return true;
+    return USERNAME_ATTR_RE.test(fieldMeta(el));
+  }
+
+  function hasExplicitAuthSignal(el) {
+    const ac = autocompleteTokens(el);
+    if (ac.includes("username") || ac.includes("webauthn")) return true;
+
+    const form = el.form;
+    if (form) {
+      if (form.querySelector(PASSWORD_SEL)) return true;
+      const formMeta = `${form.getAttribute("action") || ""} ${form.id || ""} ${form.name || ""}`;
+      if (AUTH_FORM_RE.test(formMeta)) return true;
+      const buttons = form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])');
+      for (const btn of buttons) {
+        const txt = (btn.tagName === "INPUT" ? btn.value : btn.textContent) || "";
+        if (AUTH_FORM_RE.test(txt)) return true;
+      }
+    }
+    return AUTH_URL_RE.test(`${location.hostname}${location.pathname}`);
+  }
+
+  function hasLoginContext(el) {
+    if (isPaymentForm(el)) return false;
+    const ac = autocompleteTokens(el);
+    if (ac.includes("username") || ac.includes("webauthn")) return true;
+
+    const form = el.form;
+    const visibleInputs = deepQueryAll(FIELD_SEL, form || el.getRootNode()).filter(visible);
+    if (hasExplicitAuthSignal(el)) {
+      // Allow up to 4 inputs when explicit auth signals (hidden password, Sign in button,
+      // or auth route) are present (e.g., org + email + username SSO step 1).
+      return visibleInputs.length <= 4;
+    }
+
+    // Weak 2-step signal: a single-field form whose submit button says "Next" / "Continue".
+    if (form && visibleInputs.length === 1) {
+      const buttons = form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])');
+      for (const btn of buttons) {
+        const txt = (btn.tagName === "INPUT" ? btn.value : btn.textContent) || "";
+        if (WEAK_STEP_BTN_RE.test(txt)) return true;
+      }
+    }
+    return false;
   }
 
   const OTP_KEYWORDS = [
-    "2facode", "approvalscode", "authcode", "authentication", "mfacode", "onetimecode",
-    "onetimepassword", "otccode", "otcconfirmation", "otpcode", "secondfactor", "securitycode",
+    "2facode", "approvalscode", "authcode", "authenticationcode", "mfacode", "onetimecode",
+    "onetimepassword", "otccode", "otcconfirmation", "otpcode", "secondfactor",
     "smscode", "totp", "totpcode", "twofa", "twofactor", "twofactorcode", "verificationcode",
     "verifycode",
   ];
   const OTP_NEVER = ["recovery", "backup"];
-  const OTP_AMBIGUOUS = ["code", "otc", "otp", "2fa", "mfa", "pin", "token", "challenge"];
+  const OTP_AMBIGUOUS = ["code", "otc", "otp", "2fa", "mfa", "pin", "token", "challenge", "securitycode"];
   const OTP_EXCLUDE = [
     "zip", "postal", "postcode", "coupon", "promo", "discount", "referral",
     "invite", "area", "country", "currency", "barcode", "encode", "decode", "search", "captcha",
-    "user", "email", "phone", "address",
+    "user", "email", "phone", "address", "cvv", "cvc", "card",
   ];
   const OTP_TYPES = new Set(["text", "tel", "number"]);
-
-  function fieldWords(el) {
-    return `${el.name} ${el.id} ${el.autocomplete} ${el.placeholder || ""} ${
-      el.getAttribute("aria-label") || ""} ${el.className}`.toLowerCase().replace(/[\s_-]/g, "");
-  }
 
   function namedLikeOtp(el) {
     const words = fieldWords(el);
     if (OTP_NEVER.some((w) => words.includes(w))) return false;
-    if ((el.autocomplete || "").toLowerCase().includes("one-time-code")) return true;
+    if (autocompleteTokens(el).includes("one-time-code")) return true;
     if (!OTP_TYPES.has(el.type)) return false;
+    if (isPaymentForm(el)) return false;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    if (role === "searchbox" || (el.inputMode || "").toLowerCase() === "search") return false;
+    if (NON_AUTH_FIELD_RE.test(fieldMeta(el))) return false;
     if (OTP_EXCLUDE.some((w) => words.includes(w))) return false;
     if (OTP_KEYWORDS.some((w) => words.includes(w))) return true;
     if (!OTP_AMBIGUOUS.some((w) => words.includes(w))) return false;
-    return (el.maxLength >= 4 && el.maxLength <= 10) || el.inputMode === "numeric"
+    // Ambiguous terms (including checkout "Security code") require both numeric/length bounds
+    // AND login/auth context (or a sibling password field) so payment CVV fields never trigger.
+    const looksNumericCode = (el.maxLength >= 4 && el.maxLength <= 10) || el.inputMode === "numeric"
       || /0-9|\d/.test(el.pattern || "");
+    if (!looksNumericCode) return false;
+    return hasExplicitAuthSignal(el) || Boolean(passwordField(el));
   }
 
   function segmentGroup(el) {
-    if (el.maxLength !== 1) return null;
-    const group = deepQueryAll(SEGMENT_SEL, el.form || el.getRootNode())
-      .filter((f) => visible(f) && f.maxLength === 1 && OTP_TYPES.has(f.type));
-    return group.length >= 4 && group.length <= 10 && group.includes(el) ? group : null;
+    if (el.maxLength !== 1 || isExcludedNonAuthField(el)) return null;
+    const scope = el.form || el.getRootNode();
+    const group = deepQueryAll(SEGMENT_SEL, scope)
+      .filter((f) => visible(f) && f.maxLength === 1 && OTP_TYPES.has(f.type) && !isExcludedNonAuthField(f));
+    return group.length >= 4 && group.length <= 8 && group.includes(el) ? group : null;
   }
 
   function isOtpField(el) {
@@ -121,11 +270,14 @@
   }
 
   function looksLikePassword(el) {
+    if (!el) return false;
     if (el.type === "password") return true;
-    if (!OTP_TYPES.has(el.type)) return false;
-    const words = fieldWords(el);
-    return words.includes("password")
-      && !/passwordless|passwordhint|forgotpassword|resetpassword/.test(words);
+    if (!OTP_TYPES.has(el.type) || isExcludedNonAuthField(el)) return false;
+    const ac = autocompleteTokens(el);
+    if (ac.includes("current-password") || ac.includes("new-password")) return true;
+    const idName = `${el.name || ""} ${el.id || ""}`.toLowerCase().replace(/[\s_-]/g, "");
+    return idName.includes("password")
+      && !/passwordless|passwordhint|forgotpassword|resetpassword/.test(idName);
   }
 
   function within(el, selector) {
@@ -138,12 +290,23 @@
   }
 
   function findUsernameField(pwField) {
-    const all = within(pwField, USERNAME_SEL).filter((el) => !looksLikePassword(el));
+    if (!pwField) return null;
+    // Scope strictly to pwField.form when present so a password field never claims inputs
+    // belonging to unrelated forms elsewhere on the page.
+    const scope = pwField.form || pwField.getRootNode();
+    const opts = { allowPhone: Boolean(pwField.form) };
+    const all = deepQueryAll(USERNAME_SEL, scope)
+      .filter((el) => visible(el) && !looksLikePassword(el) && !isExcludedNonAuthField(el, opts));
     const before = all
       .filter((inp) => pwField.compareDocumentPosition(inp) & Node.DOCUMENT_POSITION_PRECEDING)
       .reverse();
-    return before.find(looksLikeUsername) || before[0]
-      || all.find(looksLikeUsername) || all[0] || null;
+    if (pwField.form) {
+      return before.find((el) => looksLikeUsername(el, opts))
+        || before[0]
+        || all.find((el) => looksLikeUsername(el, opts))
+        || null;
+    }
+    return before.find((el) => looksLikeUsername(el, opts)) || null;
   }
 
   function setValue(el, value) {
@@ -236,6 +399,10 @@
   let menuRows = [];
   let menuKeySelectedIdx = -1;
 
+  // Per-field and per-page dismissal state so dismissed menus stay dismissed while typing/editing.
+  const dismissedFields = new WeakSet();
+  let pageDismissed = false;
+
   function setMenuKeySelection(idx) {
     if (!menuRows.length) return;
     menuKeySelectedIdx = ((idx % menuRows.length) + menuRows.length) % menuRows.length;
@@ -261,6 +428,16 @@
     menuKeySelectedIdx = -1;
   }
 
+  function dismissField(field) {
+    if (field) dismissedFields.add(field);
+    removeMenu();
+  }
+
+  function dismissPage() {
+    pageDismissed = true;
+    removeMenu();
+  }
+
   function isMenuHostUntampered(host) {
     if (!host || !host.isConnected || menuTampered || !menuExpectedPos) return false;
     const cs = window.getComputedStyle(host);
@@ -279,11 +456,13 @@
   function showMenu(anchor, creds, aliases, codes) {
     removeMenu();
     aliases = aliases || [];
-    if (!creds.length && !aliases.length) return;
+    if (pageDismissed || !creds.length && !aliases.length) return;
 
     const rect = anchor.getBoundingClientRect();
-    const expectedTop = Math.max(0, Math.round(rect.bottom + 2));
-    const expectedLeft = Math.max(0, Math.round(rect.left));
+    const minW = Math.min(Math.max(Math.round(rect.width), 268), 380);
+    const spaceBelow = Math.round(window.innerHeight - rect.bottom - 14);
+    const expectedTop = Math.max(4, Math.round(rect.bottom + 2));
+    const expectedLeft = Math.max(4, Math.min(Math.round(rect.left), Math.max(4, window.innerWidth - minW - 8)));
     menuExpectedPos = { top: expectedTop, left: expectedLeft };
     menuTampered = false;
 
@@ -303,9 +482,9 @@
         color-scheme: light dark;
       }
       .menu {
-        min-width: ${Math.max(Math.round(rect.width), 268)}px;
+        min-width: ${minW}px;
         max-width: 380px;
-        max-height: ${Math.max(180, Math.round(window.innerHeight - rect.bottom - 14))}px;
+        max-height: ${Math.max(180, spaceBelow)}px;
         overflow-y: auto;
         background: #ffffff;
         color: #1d1d1f;
@@ -320,20 +499,54 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 6px 8px;
+        gap: 8px;
+        padding: 5px 6px 5px 8px;
         color: #6e6e73;
         font-size: 11px;
         font-weight: 500;
         user-select: none;
+      }
+      .hdr-title {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .hdr.sep {
         margin-top: 4px;
         padding-top: 8px;
         border-top: 1px solid #e5e5ea;
       }
+      .hdr-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex: none;
+      }
       .hint {
         font-size: 10px;
-        opacity: 0.75;
+        opacity: 0.72;
+        margin-right: 2px;
+      }
+      .hdr-btn {
+        border: 1px solid transparent;
+        border-radius: 5px;
+        background: transparent;
+        color: inherit;
+        font: 10px -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif;
+        padding: 2px 5px;
+        cursor: pointer;
+        line-height: 1.2;
+      }
+      .hdr-btn:hover {
+        background: rgba(128, 128, 128, 0.16);
+        color: #1d1d1f;
+      }
+      .close-btn {
+        font-size: 14px;
+        font-weight: 600;
+        padding: 0 5px;
+        line-height: 1.1;
       }
       .row {
         display: flex;
@@ -420,6 +633,10 @@
         .hdr.sep {
           border-top-color: #2c313c;
         }
+        .hdr-btn:hover {
+          background: rgba(255, 255, 255, 0.12);
+          color: #f5f5f7;
+        }
         .row:hover, .row:focus, .row.selected {
           background: rgba(56, 189, 248, 0.15);
         }
@@ -438,17 +655,48 @@
     const menu = document.createElement("div");
     menu.className = "menu";
 
-    function addHeader(text, sep, showHint) {
+    function addHeader(text, sep, showControls) {
       const el = document.createElement("div");
       el.className = sep ? "hdr sep" : "hdr";
       const lbl = document.createElement("span");
+      lbl.className = "hdr-title";
       lbl.textContent = text;
       el.appendChild(lbl);
-      if (showHint) {
+      if (showControls) {
+        const actions = document.createElement("span");
+        actions.className = "hdr-actions";
+
         const hint = document.createElement("span");
         hint.className = "hint";
-        hint.textContent = "↑↓ · Enter";
-        el.appendChild(hint);
+        hint.textContent = "↑↓ · Esc";
+        actions.appendChild(hint);
+
+        const hideBtn = document.createElement("button");
+        hideBtn.type = "button";
+        hideBtn.className = "hdr-btn";
+        hideBtn.textContent = "Hide";
+        hideBtn.title = "Hide autofill popup on this page";
+        hideBtn.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dismissPage();
+        });
+        actions.appendChild(hideBtn);
+
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "hdr-btn close-btn";
+        closeBtn.textContent = "×";
+        closeBtn.title = "Dismiss for this field (Esc)";
+        closeBtn.setAttribute("aria-label", "Dismiss");
+        closeBtn.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dismissField(anchor);
+        });
+        actions.appendChild(closeBtn);
+
+        el.appendChild(actions);
       }
       menu.appendChild(el);
     }
@@ -616,17 +864,32 @@
     });
   }
 
+  function isFieldActive(field) {
+    if (!field) return false;
+    const root = field.getRootNode ? field.getRootNode() : document;
+    return Boolean(root && root.activeElement === field);
+  }
+
+  function renderMenuForField(field) {
+    if (pageDismissed || dismissedFields.has(field) || !visible(field)) return;
+    getMatches().then(({ credentials, aliases }) => {
+      if (pageDismissed || dismissedFields.has(field) || !isFieldActive(field)) return;
+      if (isOtpField(field)) {
+        showMenu(field, credentials.filter((c) => c.has_totp), [], true);
+        return;
+      }
+      showMenu(field, filterCreds(credentials, field), filterAliases(aliases, field), false);
+    });
+  }
+
   function attach(field) {
     if (field.__applepw) return;
     field.__applepw = true;
     const open = (e) => {
+      if (pageDismissed || dismissedFields.has(field)) return;
       if (!hasTrustedFocusOrGesture(e)) return;
-      getMatches().then(({ credentials, aliases }) => {
-        if (isOtpField(field)) {
-          return showMenu(field, credentials.filter((c) => c.has_totp), [], true);
-        }
-        showMenu(field, filterCreds(credentials, field), filterAliases(aliases, field), false);
-      });
+      if (e.type === "click" && menuHost && menuAnchor === field) return;
+      renderMenuForField(field);
     };
     field.addEventListener("focus", open);
     field.addEventListener("click", open);
@@ -640,23 +903,43 @@
         field.__applepwFilled = false;
         return;
       }
-      open(e);
+      // Only live-filter an ALREADY OPEN menu; never resurrect a closed or dismissed menu on typing.
+      if (!menuHost || menuAnchor !== field) return;
+      if (!hasTrustedFocusOrGesture(e)) return;
+      renderMenuForField(field);
     });
   }
 
   function scan() {
+    if (pageDismissed) return;
     const fields = deepQueryAll(FIELD_SEL).filter(visible);
     const passwords = fields.filter(looksLikePassword);
-    passwords.forEach(attach);
-    fields.forEach((el) => {
-      if (looksLikePassword(el)) return;
-      if (isOtpField(el) || passwords.length || looksLikeUsername(el)) attach(el);
-    });
+    const targets = new Set();
+
+    for (const pw of passwords) {
+      targets.add(pw);
+      const user = findUsernameField(pw);
+      if (user) targets.add(user);
+    }
+
+    for (const el of fields) {
+      if (targets.has(el)) continue;
+      if (isOtpField(el)) {
+        targets.add(el);
+        continue;
+      }
+      const allowPhone = hasExplicitAuthSignal(el);
+      if (looksLikeUsername(el, { allowPhone }) && hasLoginContext(el)) {
+        targets.add(el);
+      }
+    }
+
+    targets.forEach(attach);
   }
 
   let scanTimer = null;
   function scheduleScan() {
-    if (scanTimer !== null) return;
+    if (scanTimer !== null || pageDismissed) return;
     scanTimer = setTimeout(() => {
       scanTimer = null;
       requestAnimationFrame(scan);
@@ -674,12 +957,25 @@
     removeMenu();
   });
 
+  window.addEventListener("resize", () => {
+    if (menuHost) removeMenu();
+  });
+
+  window.addEventListener("scroll", (e) => {
+    if (!menuHost) return;
+    const path = e.composedPath ? e.composedPath() : [e.target];
+    if (path.includes(menuHost)) return;
+    removeMenu();
+  }, { capture: true, passive: true });
+
   document.addEventListener("keydown", (e) => {
-    if (!menuHost || !menuRows.length) return;
+    if (!menuHost) return;
     if (e.key === "Escape") {
-      removeMenu();
+      e.stopPropagation();
+      dismissField(menuAnchor);
       return;
     }
+    if (!menuRows.length) return;
     if (!e.isTrusted || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
     const path = e.composedPath ? e.composedPath() : [e.target];
     const inAnchorOrMenu = e.target === menuAnchor || path.includes(menuHost);
@@ -705,6 +1001,15 @@
       picked.pick();
     }
   });
+
+  function resetPageDismissal() {
+    if (!pageDismissed) return;
+    pageDismissed = false;
+    scheduleScan();
+  }
+
+  window.addEventListener("popstate", resetPageDismissal);
+  window.addEventListener("hashchange", resetPageDismissal);
 
   window.addEventListener("pagehide", () => {
     removeMenu();

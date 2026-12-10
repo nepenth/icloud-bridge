@@ -60,7 +60,7 @@ icloud-bridge-omarchy-setup --enable-bar-widget
 >
 > `icloud-bridge` does **not** redistribute `Sank6/Anisette-on-Wine` or any Apple/Microsoft binaries. Instead, `icloud-bridge-anisette-setup` compiles a local image on your own machine for personal use from digest-pinned `debian:trixie-slim` + pinned `Sank6/Anisette-on-Wine`, fetches & SHA-256-verifies official Microsoft Store iCloud (x64) DLLs directly from Microsoft's Delivery Optimization CDN, provisions CoreADI with Apple's SHA-256-verified Root CA, and installs a rootless Podman Quadlet (`127.0.0.1:6969`) in its own isolated `pasta` network namespace (`--host-lo-to-ns-lo,-T,none,-U,none`) — zero Wine packages on your host and zero host-network exposure.
 >
-> Password and 2FA copies from both the CLI TUI and the Chrome extension popup execute directly in the native host via `/usr/bin/wl-copy --sensitive --paste-once` with a detached 30-second SHA-256 auto-clear timer (passwords are excluded from clipboard managers and never returned to extension popup JavaScript during copy).
+> Password and 2FA copies from both the CLI TUI and the Chrome extension popup execute directly in the native host via `/usr/bin/wl-copy --sensitive --type text/plain` (detached session) with a detached 30-second SHA-256 auto-clear timer (passwords are excluded from clipboard managers and never returned to extension popup JavaScript during copy).
 
 ```bash
 icloud-bridge-anisette-setup

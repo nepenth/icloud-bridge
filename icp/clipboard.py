@@ -1,8 +1,12 @@
 """Hardened desktop clipboard helper shared by CLI (`icp show`) and NativeMessagingHost.
 
-On Wayland (Omarchy), copies sensitive secrets using `/usr/bin/wl-copy --sensitive --paste-once`
-so clipboard managers (like cliphist / Omarchy Clipboard) exclude the secret and it expires after
-one paste, backed by a detached 30-second SHA-256 clear timer that survives popup/TUI exit.
+On Wayland (Omarchy), copies sensitive secrets using `/usr/bin/wl-copy --sensitive --type text/plain`
+in a detached session (`start_new_session=True`) so clipboard managers (like Omarchy Clipboard /
+cliphist) exclude the secret via `x-kde-passwordManagerHint` and the clipboard survives native-host
+or floating-terminal exit, backed by a detached 30-second SHA-256 clear timer.
+
+Note: `--paste-once` is intentionally NOT used because Wayland clipboard watchers (`wl-paste --watch`)
+and XWayland clipboard bridges immediately consume the single paste before the user can press Ctrl+V.
 """
 
 from __future__ import annotations
@@ -72,13 +76,29 @@ def copy_to_clipboard(text: str, *, sensitive: bool = False,
     wl_copy = find_clipboard_binary("wl-copy")
     if wl_copy:
         variants = (
-            ([wl_copy, "--sensitive", "--paste-once"], [wl_copy, "--sensitive"], [wl_copy])
-            if sensitive else ([wl_copy],)
+            (
+                [wl_copy, "--sensitive", "--type", "text/plain"],
+                [wl_copy, "--sensitive"],
+                [wl_copy, "--type", "text/plain"],
+                [wl_copy],
+            )
+            if sensitive
+            else (
+                [wl_copy, "--type", "text/plain"],
+                [wl_copy],
+            )
         )
         for cmd in variants:
             try:
-                subprocess.run(cmd, input=payload, check=True, timeout=5,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(
+                    cmd,
+                    input=payload,
+                    check=True,
+                    timeout=5,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
                 if sensitive:
                     wl_paste = find_clipboard_binary("wl-paste")
                     if wl_paste:
@@ -92,8 +112,15 @@ def copy_to_clipboard(text: str, *, sensitive: bool = False,
     xclip = find_clipboard_binary("xclip")
     if xclip:
         try:
-            subprocess.run([xclip, "-selection", "clipboard"], input=payload, check=True, timeout=5,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                [xclip, "-selection", "clipboard"],
+                input=payload,
+                check=True,
+                timeout=5,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
             if sensitive:
                 _schedule_clipboard_clear(
                     [xclip, "-selection", "clipboard"],

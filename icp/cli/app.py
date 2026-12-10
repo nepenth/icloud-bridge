@@ -506,7 +506,7 @@ def _run_tui(store) -> int:
                     c = shown[sel]
                     if ch == 16:
                         ok_copy = _copy_to_clipboard(c.password, sensitive=True)
-                        msg = (f"password copied (sensitive, clears after paste/{CLIPBOARD_CLEAR_SECONDS}s)"
+                        msg = (f"password copied (sensitive, clears in {CLIPBOARD_CLEAR_SECONDS}s)"
                                if ok_copy else "copy failed (install wl-clipboard or xclip)")
                     elif ch == 21:
                         ok_copy = _copy_to_clipboard(c.username, sensitive=False)
@@ -518,7 +518,7 @@ def _run_tui(store) -> int:
                             msg = "no 2FA code for this login"
                         else:
                             ok_copy = _copy_to_clipboard(code["code"], sensitive=True)
-                            msg = ("2FA code copied (sensitive)"
+                            msg = (f"2FA code copied (sensitive, clears in {CLIPBOARD_CLEAR_SECONDS}s)"
                                    if ok_copy else "copy failed (install wl-clipboard or xclip)")
                 continue
             if ch == 27:
